@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SHIT HAPPENS — Online Party Game</title>
+  <meta name="description" content="Rank life's absolute worst nightmares from 1 to 100 with your friends online. No server setup required." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;800&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+  <!-- PeerJS for zero-backend WebRTC P2P multiplayer on GitHub Pages -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div id="emote-layer" class="emote-layer" aria-hidden="true"></div>
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- TOP NAVIGATION BAR -->
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-logo">💩</span>
+      <span class="brand-title">SHIT HAPPENS <span class="brand-sub">ONLINE</span></span>
+    </div>
+    <div class="topbar-actions">
+      <span id="net-pill" class="net-pill hidden">● Connected</span>
+      <button id="btn-rules" type="button" class="btn-ghost">📖 Rules</button>
+      <button id="btn-mute" type="button" class="btn-ghost">🔊 Sound</button>
+    </div>
+  </header>
+
+  <main class="app-shell">
+    <!-- ==================== 1. LANDING SCREEN ==================== -->
+    <section id="screen-landing" class="screen landing-screen">
+      <div class="hero-block">
+        <div class="hero-pills">
+          <span class="pill pill-yellow" id="total-cards-badge">263 UNCENSORED CARDS</span>
+          <span class="pill pill-red">18+ DARK HUMOR</span>
+          <span class="pill pill-lime">P2P ROOM CODES</span>
+        </div>
+        <h1 class="hero-title">RANK THE <span class="text-yellow">WORST</span><br />DAY OF YOUR LIFE.</h1>
+        <p class="hero-sub">
+          How bad is ripping a wet shart in a job interview compared to finding your mom's OnlyFans?
+          Create a room, drop the code in Discord, and build a 10-card Misery Lane before your friends steal your shit.
+        </p>
+      </div>
+
+      <div class="landing-card">
+        <div class="profile-row">
+          <div class="field-group">
+            <label for="input-name">YOUR DISPLAY NAME</label>
+            <input id="input-name" type="text" maxlength="18" placeholder="e.g. ChaosGremlin" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label>PICK YOUR AVATAR</label>
+            <div id="avatar-picker" class="avatar-picker"></div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="landing-grid">
+          <!-- Host Online Room -->
+          <div class="action-box action-box-primary">
+            <h3>🚀 Host an Online Room</h3>
+            <p>Generates a private 5-letter room code &amp; invite link for friends anywhere.</p>
+            <button id="btn-create-room" type="button" class="btn-primary btn-full">CREATE ONLINE ROOM</button>
+          </div>
+
+          <!-- Join Online Room -->
+          <div class="action-box">
+            <h3>🔑 Join a Friend's Room</h3>
+            <p>Enter the 5-letter room code your host dropped in Discord.</p>
+            <div class="join-row">
+              <input id="input-room-code" type="text" maxlength="6" placeholder="ROOM CODE" class="input-code" autocomplete="off" />
+              <button id="btn-join-room" type="button" class="btn-secondary">JOIN →</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="local-bar">
+          <span>Want to test solo or play pass-and-play on one screen?</span>
+          <button id="btn-play-local" type="button" class="btn-ghost-yellow">🎮 Solo / Pass-and-Play</button>
+        </div>
+
+        <div id="landing-status" class="landing-status hidden"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. LOBBY SCREEN ==================== -->
+    <section id="screen-lobby" class="screen lobby-screen hidden">
+      <div class="lobby-header">
+        <div>
+          <span class="eyebrow">ROOM LOBBY</span>
+          <div class="room-code-row">
+            <h2 id="lobby-room-code" class="room-code-big">XXXXX</h2>
+            <div id="lobby-online-share" class="share-btns">
+              <button id="btn-copy-code" type="button" class="btn-secondary btn-sm">📋 Copy Code</button>
+              <button id="btn-copy-link" type="button" class="btn-primary btn-sm">🔗 Copy Invite Link</button>
+            </div>
+          </div>
+        </div>
+        <button id="btn-leave-lobby" type="button" class="btn-danger-ghost">Leave Room</button>
+      </div>
+
+      <div class="lobby-grid">
+        <!-- Left column: Players + Custom Cards -->
+        <div class="lobby-col">
+          <div class="panel">
+            <div class="panel-head">
+              <h3>Players</h3>
+              <span id="lobby-player-count" class="badge badge-yellow">1/10</span>
+            </div>
+            <div id="lobby-players" class="lobby-players"></div>
+
+            <!-- Only shown in Local Pass-and-Play mode -->
+            <div id="local-add-player-box" class="local-add-box hidden">
+              <input id="input-local-player" type="text" maxlength="18" placeholder="Add another local player..." />
+              <button id="btn-add-local-player" type="button" class="btn-secondary btn-sm">+ Add</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>🃏 Inside-Joke Custom Cards</h3>
+              <button id="btn-toggle-custom-card" type="button" class="btn-ghost btn-sm">+ Create Card</button>
+            </div>
+            <p class="panel-hint">Anyone in the lobby can sneak custom cards (roasting your friends) into the deck!</p>
+
+            <div id="custom-card-form" class="custom-card-form hidden">
+              <div class="cc-row">
+                <input id="cc-title" type="text" maxlength="140" placeholder="What awful shit happens? (e.g. 'Alex crashes his car again')" />
+              </div>
+              <div class="cc-row">
+                <input id="cc-desc" type="text" maxlength="200" placeholder="Optional punchline / flavor text..." />
+              </div>
+              <div class="cc-row cc-row-split">
+                <input id="cc-rating" type="number" min="1" max="100" step="0.5" placeholder="Misery (1-100)" />
+                <input id="cc-emoji" type="text" maxlength="4" placeholder="Emoji (🃏)" value="🃏" />
+                <button id="btn-submit-custom-card" type="button" class="btn-primary btn-sm">Add to Deck</button>
+              </div>
+            </div>
+
+            <div id="custom-cards-list" class="custom-cards-list"></div>
+          </div>
+        </div>
+
+        <!-- Right column: Rules & Packs -->
+        <div class="lobby-col">
+          <div class="panel">
+            <div class="panel-head">
+              <h3>Match Settings</h3>
+              <span id="lobby-deck-count" class="badge badge-dim">263 cards in deck</span>
+            </div>
+
+            <div class="settings-grid">
+              <div class="setting-row">
+                <label for="setting-target">Cards to Win</label>
+                <select id="setting-target">
+                  <option value="7">Quick (7 Cards)</option>
+                  <option value="10" selected>Classic (10 Cards)</option>
+                  <option value="12">Marathon (12 Cards)</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <label for="setting-timer">Turn Timer</label>
+                <select id="setting-timer">
+                  <option value="0" selected>Off (Chill Discord Pace)</option>
+                  <option value="30">30 Seconds</option>
+                  <option value="45">45 Seconds</option>
+                  <option value="60">60 Seconds</option>
+                </select>
+              </div>
+              <label class="setting-toggle">
+                <input id="setting-steal" type="checkbox" checked />
+                <div>
+                  <b>Classic Steal Pass-Around</b>
+                  <small>If you miss, the hidden card passes clockwise so the next player can steal it!</small>
+                </div>
+              </label>
+            </div>
+
+            <h4 class="subhead">Active Card Packs</h4>
+            <div id="lobby-packs" class="packs-list"></div>
+          </div>
+
+          <div class="lobby-cta-box">
+            <button id="btn-start-game" type="button" class="btn-primary btn-xl btn-full">START GAME 🔥</button>
+            <div id="guest-wait-msg" class="guest-wait hidden">Waiting for the host to start the match...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. ACTIVE GAME SCREEN ==================== -->
+    <section id="screen-game" class="screen game-screen hidden">
+      <!-- Game Meta Bar -->
+      <div class="game-bar">
+        <div class="game-bar-left">
+          <span id="game-round" class="badge badge-yellow">ROUND 1</span>
+          <span id="game-deck-left" class="badge badge-dim">DECK: 250</span>
+          <span id="game-target-info" class="badge badge-dim">FIRST TO 10</span>
+          <span id="game-timer" class="badge badge-red hidden">⏱ 30s</span>
+        </div>
+        <div class="game-bar-right">
+          <button id="btn-toggle-log" type="button" class="btn-ghost btn-sm">💬 Log &amp; Chat</button>
+          <button id="btn-leave-game" type="button" class="btn-danger-ghost btn-sm">Exit</button>
+        </div>
+      </div>
+
+      <!-- Dynamic Turn Status Banner -->
+      <div id="turn-banner" class="turn-banner"></div>
+
+      <!-- Mystery Card Stage -->
+      <div class="stage-wrap">
+        <div id="mystery-card" class="mystery-card"></div>
+        <button id="btn-next-turn" type="button" class="btn-primary btn-xl next-turn-btn hidden">DRAW NEXT CARD →</button>
+      </div>
+
+      <!-- Players Roster Strip -->
+      <div class="roster-section">
+        <div class="roster-hint">Click any player to inspect their Shit Lane:</div>
+        <div id="players-strip" class="players-strip"></div>
+      </div>
+
+      <!-- Active / Inspected Shit Lane -->
+      <div class="lane-panel">
+        <div id="lane-owner-label" class="lane-owner-label"></div>
+        <div class="lane-scale-bar">
+          <span>1 — MILDLY ANNOYING</span>
+          <span>50 — DEEP SHIT</span>
+          <span>100 — ROCK BOTTOM</span>
+        </div>
+        <div id="shit-lane" class="shit-lane"></div>
+      </div>
+
+      <!-- Quick Emote Reaction Bar -->
+      <div class="emote-bar-wrap">
+        <span class="emote-label">REACT:</span>
+        <div id="emote-bar" class="emote-bar"></div>
+      </div>
+
+      <!-- Collapsible Activity Log & Mini Chat Drawer -->
+      <aside id="side-drawer" class="side-drawer">
+        <div class="drawer-head">
+          <h3>Game Log &amp; Chat</h3>
+          <button id="btn-close-drawer" type="button" class="btn-ghost btn-sm">✕</button>
+        </div>
+        <div id="game-log-list" class="game-log-list"></div>
+        <div class="drawer-chat">
+          <input id="input-chat" type="text" maxlength="140" placeholder="Talk shit in chat..." />
+          <button id="btn-send-chat" type="button" class="btn-primary btn-sm">Send</button>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ==================== 4. GAME OVER SCREEN ==================== -->
+    <section id="screen-gameover" class="screen gameover-screen hidden">
+      <div class="gameover-card">
+        <div id="winner-avatar" class="winner-avatar">🏆</div>
+        <span class="eyebrow">MISERY CHAMPION</span>
+        <h2 id="winner-name" class="winner-name">Player Wins!</h2>
+        <p id="winner-sub" class="winner-sub"></p>
+
+        <div id="gameover-leaderboard" class="leaderboard"></div>
+
+        <div class="gameover-actions">
+          <button id="btn-play-again" type="button" class="btn-primary btn-xl">PLAY AGAIN (BACK TO LOBBY) 🔥</button>
+          <button id="btn-gameover-home" type="button" class="btn-ghost">Return Home</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== RULES MODAL ==================== -->
+  <div id="modal-rules" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>📖 How to Play Shit Happens</h2>
+        <button id="btn-close-rules" type="button" class="btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <ol class="rules-list">
+          <li><b>Your Shit Lane:</b> Everyone starts with <b>3 awful life scenarios</b> ranked from <b>1</b> (mildly annoying) to <b>100</b> (absolute rock bottom).</li>
+          <li><b>Rank the Mystery Card:</b> On your turn, a fresh nightmare appears with its Misery Index <b>hidden</b>. Decide where it ranks compared to the cards in your Shit Lane and click that glowing <b>Drop Slot</b>.</li>
+          <li><b>Nail It to Keep It:</b> If the card's Misery Index falls inside your chosen range (ties count in your favor!), you keep the card in your lane.</li>
+          <li><b>Classic Steal Pass-Around:</b> If you miss, the Misery Index stays <b>secret</b> and passes clockwise to the next player for a chance to steal it! If everyone misses, the rating is revealed and the card is discarded.</li>
+          <li><b>Win the Game:</b> First player to reach <b>10 cards</b> (or whatever target the host sets) in their Shit Lane wins!</li>
+        </ol>
+        <div class="rules-tip">
+          <b>💡 Discord Tip:</b> Everyone sees which slot the active player is hovering over in real time — perfect for yelling terrible advice in voice chat.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/ui.js"></script>
+</body>
+</html>
