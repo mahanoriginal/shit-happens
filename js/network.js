@@ -1,16 +1,9 @@
-// ============================================================================
-// SHIT HAPPENS ONLINE — PEERJS WEBRTC P2P MULTIPLAYER LAYER
-// Works 100% statically on GitHub Pages with zero custom backend server.
-// ============================================================================
-
-const PEER_PREFIX = "shithappens-ghp-v1-";
+const PEER_PREFIX = "shithappens-fitb-v2-";
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 export function generateRoomCode(len = 5) {
   let code = "";
-  for (let i = 0; i < len; i++) {
-    code += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
-  }
+  for (let i = 0; i < len; i++) code += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
   return code;
 }
 
@@ -37,40 +30,29 @@ const PEER_CONFIG = {
 
 export class NetworkManager {
   constructor(handlers = {}) {
-    this.handlers = handlers; // { onStatus, onMessage, onPeerConnect, onPeerDisconnect, onError }
+    this.handlers = handlers;
     this.peer = null;
-    this.role = null; // "host" | "guest" | "local"
+    this.role = null;
     this.roomCode = null;
     this.hostConn = null;
-    this.guestConns = new Map(); // peerId -> DataConnection
-    this.playerPeerMap = new Map(); // playerId -> peerId
+    this.guestConns = new Map();
+    this.playerPeerMap = new Map();
+    this.peerPlayerMap = new Map();
     this.heartbeatTimer = null;
   }
 
   _emit(name, ...args) {
-    if (typeof this.handlers[name] === "function") {
-      this.handlers[name](...args);
-    }
+    if (typeof this.handlers[name] === "function") this.handlers[name](...args);
   }
 
   destroy() {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-    this.guestConns.forEach((c) => {
-      try { c.close(); } catch {}
-    });
+    if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+    this.guestConns.forEach((c) => { try { c.close(); } catch {} });
     this.guestConns.clear();
     this.playerPeerMap.clear();
-    if (this.hostConn) {
-      try { this.hostConn.close(); } catch {}
-      this.hostConn = null;
-    }
-    if (this.peer) {
-      try { this.peer.destroy(); } catch {}
-      this.peer = null;
-    }
+    this.peerPlayerMap.clear();
+    if (this.hostConn) { try { this.hostConn.close(); } catch {} this.hostConn = null; }
+    if (this.peer) { try { this.peer.destroy(); } catch {} this.peer = null; }
     this.role = null;
     this.roomCode = null;
   }
@@ -92,32 +74,23 @@ export class NetworkManager {
 
       let settled = false;
       const timeout = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          this.destroy();
-          reject(new Error("Timed out creating room. Please try again."));
-        }
+        if (!settled) { settled = true; this.destroy(); reject(new Error("Timed out creating room. Please try again.")); }
       }, 15000);
 
       peer.on("open", () => {
         if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
+          settled = true; clearTimeout(timeout);
           this._emit("onStatus", "connected", `Room ${this.roomCode} is live`);
           resolve(this.roomCode);
         }
       });
 
-      peer.on("connection", (conn) => {
-        this._setupHostConnection(conn);
-      });
+      peer.on("connection", (conn) => this._setupHostConnection(conn));
 
       peer.on("error", (err) => {
         if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
+          settled = true; clearTimeout(timeout);
           if (err.type === "unavailable-id") {
-            // Collision — automatically retry with a fresh code
             this.createRoom(generateRoomCode()).then(resolve).catch(reject);
             return;
           }
@@ -139,34 +112,23 @@ export class NetworkManager {
       this.guestConns.set(conn.peer, conn);
       this._emit("onPeerConnect", conn.peer);
     });
-
     conn.on("data", (data) => {
       if (!data || typeof data !== "object") return;
-      if (data.type === "PING") {
-        try { conn.send({ type: "PONG", ts: data.ts }); } catch {}
-        return;
-      }
+      if (data.type === "PING") { try { conn.send({ type: "PONG", ts: data.ts }); } catch {} return; }
       if (data.playerId) {
         this.playerPeerMap.set(data.playerId, conn.peer);
+        this.peerPlayerMap.set(conn.peer, data.playerId);
       }
       this._emit("onMessage", data, conn.peer);
     });
-
     conn.on("close", () => {
       this.guestConns.delete(conn.peer);
-      let leftPlayerId = null;
-      for (const [pid, peerId] of this.playerPeerMap.entries()) {
-        if (peerId === conn.peer) {
-          leftPlayerId = pid;
-          break;
-        }
-      }
+      const leftPlayerId = this.peerPlayerMap.get(conn.peer) || null;
+      this.peerPlayerMap.delete(conn.peer);
+      if (leftPlayerId && this.playerPeerMap.get(leftPlayerId) === conn.peer) this.playerPeerMap.delete(leftPlayerId);
       this._emit("onPeerDisconnect", conn.peer, leftPlayerId);
     });
-
-    conn.on("error", () => {
-      this.guestConns.delete(conn.peer);
-    });
+    conn.on("error", () => { this.guestConns.delete(conn.peer); });
   }
 
   joinRoom(roomCode) {
@@ -176,10 +138,7 @@ export class NetworkManager {
         return;
       }
       const cleanCode = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-      if (cleanCode.length < 4) {
-        reject(new Error("Enter a valid 5-character room code."));
-        return;
-      }
+      if (cleanCode.length < 4) { reject(new Error("Enter a valid 5-character room code.")); return; }
 
       this.destroy();
       this.role = "guest";
@@ -193,8 +152,7 @@ export class NetworkManager {
       let settled = false;
       const timeout = setTimeout(() => {
         if (!settled) {
-          settled = true;
-          this.destroy();
+          settled = true; this.destroy();
           reject(new Error(`Could not find room "${cleanCode}". Double-check the code or ask the host if the room is still open.`));
         }
       }, 16000);
@@ -202,48 +160,33 @@ export class NetworkManager {
       peer.on("open", () => {
         const conn = peer.connect(targetPeerId, { reliable: true });
         this.hostConn = conn;
-
         conn.on("open", () => {
           if (!settled) {
-            settled = true;
-            clearTimeout(timeout);
+            settled = true; clearTimeout(timeout);
             this._emit("onStatus", "connected", `Connected to room ${cleanCode}`);
             this._startGuestHeartbeat();
             resolve(cleanCode);
           }
         });
-
         conn.on("data", (data) => {
-          if (!data || typeof data !== "object") return;
-          if (data.type === "PONG") return;
+          if (!data || typeof data !== "object" || data.type === "PONG") return;
           this._emit("onMessage", data, targetPeerId);
         });
-
         conn.on("close", () => {
           this._emit("onStatus", "disconnected", "Disconnected from host.");
           this._emit("onPeerDisconnect", targetPeerId, null);
         });
-
         conn.on("error", (err) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timeout);
-            reject(new Error(err.message || "Failed to connect to host."));
-          } else {
-            this._emit("onError", "Lost connection to host.");
-          }
+          if (!settled) { settled = true; clearTimeout(timeout); reject(new Error(err.message || "Failed to connect.")); }
+          else this._emit("onError", "Lost connection to host.");
         });
       });
 
       peer.on("error", (err) => {
         if (!settled) {
-          settled = true;
-          clearTimeout(timeout);
-          if (err.type === "peer-unavailable") {
-            reject(new Error(`Room "${cleanCode}" was not found. Make sure the host has the room open.`));
-          } else {
-            reject(new Error(err.message || "Connection failed."));
-          }
+          settled = true; clearTimeout(timeout);
+          if (err.type === "peer-unavailable") reject(new Error(`Room "${cleanCode}" was not found.`));
+          else reject(new Error(err.message || "Connection failed."));
         }
       });
     });
@@ -259,25 +202,24 @@ export class NetworkManager {
   }
 
   sendToHost(payload) {
-    if (this.role === "guest" && this.hostConn && this.hostConn.open) {
-      this.hostConn.send(payload);
-    }
+    if (this.role === "guest" && this.hostConn && this.hostConn.open) this.hostConn.send(payload);
   }
 
   broadcast(payload, excludePeerId = null) {
     if (this.role !== "host") return;
     this.guestConns.forEach((conn, peerId) => {
-      if (peerId !== excludePeerId && conn.open) {
-        try { conn.send(payload); } catch {}
-      }
+      if (peerId !== excludePeerId && conn.open) { try { conn.send(payload); } catch {} }
     });
   }
 
   sendToPeer(peerId, payload) {
     const conn = this.guestConns.get(peerId);
-    if (conn && conn.open) {
-      try { conn.send(payload); } catch {}
-    }
+    if (conn && conn.open) { try { conn.send(payload); } catch {} }
+  }
+
+  sendToPlayer(playerId, payload) {
+    const peerId = this.playerPeerMap.get(playerId);
+    if (peerId) this.sendToPeer(peerId, payload);
   }
 
   kickPlayer(playerId) {
@@ -285,13 +227,11 @@ export class NetworkManager {
     if (peerId) {
       const conn = this.guestConns.get(peerId);
       if (conn) {
-        try {
-          conn.send({ type: "KICKED", reason: "You were removed by the host." });
-          setTimeout(() => conn.close(), 150);
-        } catch {}
+        try { conn.send({ type: "KICKED", reason: "You were removed by the host." }); setTimeout(() => conn.close(), 150); } catch {}
       }
       this.guestConns.delete(peerId);
       this.playerPeerMap.delete(playerId);
+      this.peerPlayerMap.delete(peerId);
     }
   }
 }

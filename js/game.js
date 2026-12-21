@@ -1,14 +1,9 @@
-// ============================================================================
-// SHIT HAPPENS ONLINE — HOST-AUTHORITATIVE GAME ENGINE
-// Supports both Online P2P Multiplayer and Local Solo / Pass-and-Play.
-// ============================================================================
-
-import { MASTER_CARDS, PACK_META, shuffleDeck } from "./cards.js";
+import { MASTER_PROMPTS, MASTER_RESPONSES, PACK_META, shuffleArray } from "./cards.js";
 
 export const DEFAULT_SETTINGS = {
-  targetCards: 10,          // First to X cards in their Shit Lane wins
-  stealEnabled: true,       // Authentic Shit Happens: missed card passes clockwise!
-  turnTimerSec: 0,          // 0 = Off, or 30 / 45 / 60
+  handSize: 3,
+  targetScore: 5,
+  roundTimerSec: 0,
   enabledPacks: Object.keys(PACK_META)
 };
 
@@ -21,46 +16,25 @@ export class GameEngine {
 
   _createInitialState() {
     return {
-      mode: "online",         // "online" | "local"
+      mode: "online",
       roomCode: "",
-      phase: "lobby",         // "lobby" | "playing" | "reveal" | "gameover"
+      phase: "lobby",
       hostId: null,
       settings: { ...DEFAULT_SETTINGS, enabledPacks: [...DEFAULT_SETTINGS.enabledPacks] },
-      customCards: [],        // Custom cards added in lobby
-      players: [],            // { id, name, avatar, isHost, connected, lane: Card[], stats: { correct, steals, misses } }
-      deck: [],               // Remaining draw pile (never broadcast directly to guests!)
-      discardCount: 0,
-      turnOwnerIndex: 0,      // Whose base turn it is
-      activeGuesserIndex: 0,  // Who is currently guessing (changes during Steal Pass!)
-      triedPlayerIds: [],     // Players who already missed the current mystery card
-      currentCard: null,      // Active Mystery Card (rating stripped for guests until revealed)
-      hoveredSlot: null,      // Real-time slot hover index for spectators
-      lastResult: null,       // { type: "correct"|"steal"|"miss_pass"|"miss_discard", playerId, playerName, slotIndex, card, nextGuesserName }
-      turnEndsAt: null,       // Epoch ms if timer enabled
-      roundNumber: 1,
-      winnerId: null,
-      log: []                 // Recent game events
+      customPrompts: [],
+      customResponses: [],
+      players: [],
+      promptDeck: [],
+      responseDeck: [],
+      roundNumber: 0,
+      currentPrompt: null,
+      submissions: [],
+      votes: {},
+      roundWinners: [],
+      winnerIds: [],
+      phaseEndsAt: null,
+      log: []
     };
-  }
-
-  resetToLobby(keepPlayers = true) {
-    this._stopTimer();
-    const prevPlayers = keepPlayers
-      ? this.state.players.map((p) => ({
-          ...p,
-          lane: [],
-          stats: { correct: 0, steals: 0, misses: 0 }
-        }))
-      : [];
-    const { mode, roomCode, hostId, settings, customCards } = this.state;
-    this.state = this._createInitialState();
-    this.state.mode = mode;
-    this.state.roomCode = roomCode;
-    this.state.hostId = hostId;
-    this.state.settings = settings;
-    this.state.customCards = customCards;
-    this.state.players = prevPlayers;
-    this._notify();
   }
 
   initRoom({ mode, roomCode, hostPlayer }) {
@@ -70,6 +44,23 @@ export class GameEngine {
     this.state.roomCode = roomCode;
     this.state.hostId = hostPlayer.id;
     this.addPlayer({ ...hostPlayer, isHost: true });
+  }
+
+  resetToLobby(keepPlayers = true) {
+    this._stopTimer();
+    const prevPlayers = keepPlayers
+      ? this.state.players.map((p) => ({ ...p, score: 0, totalVotes: 0, rerollsLeft: 1, hand: [] }))
+      : [];
+    const { mode, roomCode, hostId, settings, customPrompts, customResponses } = this.state;
+    this.state = this._createInitialState();
+    this.state.mode = mode;
+    this.state.roomCode = roomCode;
+    this.state.hostId = hostId;
+    this.state.settings = settings;
+    this.state.customPrompts = customPrompts;
+    this.state.customResponses = customResponses;
+    this.state.players = prevPlayers;
+    this._notify();
   }
 
   addPlayer({ id, name, avatar, isHost = false }) {
@@ -82,21 +73,12 @@ export class GameEngine {
       this._notify();
       return { ok: true, rejoined: true };
     }
-    if (this.state.phase !== "lobby") {
-      return { ok: false, error: "Game is already in progress. Ask the host to return to lobby." };
-    }
-    if (this.state.players.length >= 10) {
-      return { ok: false, error: "Room is full (max 10 players)." };
-    }
+    if (this.state.phase !== "lobby") return { ok: false, error: "Game is already in progress. Ask the host to return to lobby." };
+    if (this.state.players.length >= 12) return { ok: false, error: "Room is full (max 12 players)." };
     const cleanName = (name || "Player").trim().slice(0, 18) || "Player";
     this.state.players.push({
-      id,
-      name: cleanName,
-      avatar: avatar || "💩",
-      isHost,
-      connected: true,
-      lane: [],
-      stats: { correct: 0, steals: 0, misses: 0 }
+      id, name: cleanName, avatar: avatar || "💩", isHost, connected: true,
+      score: 0, totalVotes: 0, rerollsLeft: 1, hand: []
     });
     this._pushLog(`${avatar || "💩"} ${cleanName} joined the room.`);
     this._notify();
@@ -106,12 +88,10 @@ export class GameEngine {
   markDisconnected(playerId) {
     const p = this.state.players.find((x) => x.id === playerId);
     if (!p) return;
-    if (this.state.phase === "lobby") {
-      this.removePlayer(playerId);
-      return;
-    }
+    if (this.state.phase === "lobby") { this.removePlayer(playerId); return; }
     p.connected = false;
     this._pushLog(`⚠️ ${p.name} disconnected (can rejoin anytime).`);
+    this._checkPhaseAutoAdvance();
     this._notify();
   }
 
@@ -121,10 +101,7 @@ export class GameEngine {
     const removed = this.state.players[idx];
     this.state.players.splice(idx, 1);
     this._pushLog(`🚪 ${removed.name} left the room.`);
-    if (this.state.phase !== "lobby" && this.state.players.length > 0) {
-      this.state.turnOwnerIndex = this.state.turnOwnerIndex % this.state.players.length;
-      this.state.activeGuesserIndex = this.state.activeGuesserIndex % this.state.players.length;
-    }
+    this._checkPhaseAutoAdvance();
     this._notify();
   }
 
@@ -134,276 +111,257 @@ export class GameEngine {
     this._notify();
   }
 
-  addCustomCard({ title, desc, rating, emoji = "🃏" }) {
-    const numRating = Math.min(100, Math.max(1, Math.round(Number(rating) * 2) / 2));
-    if (!title || !title.trim() || Number.isNaN(numRating)) return { ok: false, error: "Invalid card data." };
-    const card = {
-      id: 10000 + Date.now() + Math.floor(Math.random() * 999),
-      rating: numRating,
-      pack: "custom",
-      emoji: emoji || "🃏",
-      title: title.trim().slice(0, 140),
-      desc: (desc || "A custom nightmare straight from this lobby.").trim().slice(0, 200)
-    };
-    this.state.customCards.push(card);
-    this._pushLog(`🃏 Custom card added to the deck (${this.state.customCards.length} total).`);
+  addCustomPrompt({ text }) {
+    let clean = (text || "").trim().slice(0, 180);
+    if (!clean) return { ok: false, error: "Prompt cannot be empty." };
+    if (!clean.includes("_____")) clean = clean.replace(/[.!?]*$/, "") + " _____.";
+    const prompt = { id: "cp_" + Date.now() + "_" + Math.floor(Math.random() * 999), pack: "custom", text: clean };
+    this.state.customPrompts.push(prompt);
+    this._pushLog(`📝 Custom prompt added (${this.state.customPrompts.length} total).`);
+    this._notify();
+    return { ok: true, prompt };
+  }
+
+  removeCustomPrompt(id) {
+    this.state.customPrompts = this.state.customPrompts.filter((p) => p.id !== id);
+    this._notify();
+  }
+
+  addCustomResponse({ text, emoji = "🃏" }) {
+    const clean = (text || "").trim().slice(0, 150);
+    if (!clean) return { ok: false, error: "Card text cannot be empty." };
+    const card = { id: "cr_" + Date.now() + "_" + Math.floor(Math.random() * 999), pack: "custom", emoji: (emoji || "🃏").trim().slice(0, 4), text: clean };
+    this.state.customResponses.push(card);
+    this._pushLog(`🃏 Custom disaster card added (${this.state.customResponses.length} total).`);
     this._notify();
     return { ok: true, card };
   }
 
-  removeCustomCard(cardId) {
-    this.state.customCards = this.state.customCards.filter((c) => c.id !== cardId);
+  removeCustomResponse(id) {
+    this.state.customResponses = this.state.customResponses.filter((c) => c.id !== id);
     this._notify();
   }
 
-  getActiveDeckPool() {
+  getActivePools() {
     const enabled = new Set(this.state.settings.enabledPacks);
-    const base = MASTER_CARDS.filter((c) => enabled.has(c.pack));
-    return [...base, ...this.state.customCards];
+    return {
+      prompts: [...MASTER_PROMPTS.filter((p) => enabled.has(p.pack)), ...this.state.customPrompts],
+      responses: [...MASTER_RESPONSES.filter((r) => enabled.has(r.pack)), ...this.state.customResponses]
+    };
   }
 
   startGame() {
-    if (this.state.players.length < 1) return { ok: false, error: "Need at least 1 player." };
-    const pool = this.getActiveDeckPool();
-    const minNeeded = this.state.players.length * 3 + 15;
-    if (pool.length < minNeeded) {
-      return { ok: false, error: `Enable more packs! Need at least ${minNeeded} cards for ${this.state.players.length} players.` };
-    }
+    if (this.state.players.length < 2) return { ok: false, error: "Need at least 2 players to out-misery each other!" };
+    const { prompts, responses } = this.getActivePools();
+    const handSize = Number(this.state.settings.handSize) || 3;
+    const minCards = this.state.players.length * handSize + 10;
+    if (responses.length < minCards) return { ok: false, error: `Enable more packs or lower hand size! Need at least ${minCards} cards.` };
+    if (prompts.length < 5) return { ok: false, error: "Enable more packs to get enough prompts." };
 
-    const deck = shuffleDeck(pool);
-    this.state.players.forEach((p) => {
-      const startHand = deck.splice(0, 3).sort((a, b) => a.rating - b.rating);
-      p.lane = startHand;
-      p.stats = { correct: 0, steals: 0, misses: 0 };
-    });
-
-    this.state.deck = deck;
-    this.state.discardCount = 0;
-    this.state.phase = "playing";
-    this.state.roundNumber = 1;
-    this.state.turnOwnerIndex = 0;
-    this.state.activeGuesserIndex = 0;
-    this.state.triedPlayerIds = [];
-    this.state.lastResult = null;
-    this.state.winnerId = null;
-    this.state.hoveredSlot = null;
+    this.state.promptDeck = shuffleArray(prompts);
+    this.state.responseDeck = shuffleArray(responses);
+    this.state.roundNumber = 0;
+    this.state.winnerIds = [];
     this.state.log = [];
 
-    this._pushLog(`🔥 Game started! First to ${this.state.settings.targetCards} cards in their Shit Lane wins.`);
-    this._drawNextCard();
-    this._notify();
+    this.state.players.forEach((p) => {
+      p.score = 0; p.totalVotes = 0; p.rerollsLeft = 1;
+      p.hand = this._drawResponses(handSize);
+    });
+
+    this._pushLog(`🔥 Match started! Hand size: ${handSize} cards. First to ${this.state.settings.targetScore || "∞"} points wins.`);
+    this._startNextRound();
     return { ok: true };
   }
 
-  _drawNextCard() {
-    if (this.state.deck.length === 0) {
-      // Reshuffle unused cards from pool if deck runs dry
-      const inUse = new Set();
-      this.state.players.forEach((p) => p.lane.forEach((c) => inUse.add(c.id)));
-      const fresh = shuffleDeck(this.getActiveDeckPool().filter((c) => !inUse.has(c.id)));
-      this.state.deck = fresh;
-      this._pushLog("♻️ Deck reshuffled!");
+  _drawResponses(count) {
+    const drawn = [];
+    for (let i = 0; i < count; i++) {
+      if (this.state.responseDeck.length === 0) {
+        const inHands = new Set();
+        this.state.players.forEach((p) => p.hand.forEach((c) => inHands.add(c.id)));
+        const { responses } = this.getActivePools();
+        this.state.responseDeck = shuffleArray(responses.filter((c) => !inHands.has(c.id)));
+        if (this.state.responseDeck.length === 0) break;
+        this._pushLog("♻️ Disaster deck reshuffled!");
+      }
+      drawn.push(this.state.responseDeck.shift());
     }
-    this.state.currentCard = this.state.deck.shift() || null;
-    this.state.triedPlayerIds = [];
-    this.state.hoveredSlot = null;
-    this._startTimer();
+    return drawn;
   }
 
-  setHoveredSlot(playerId, slotIndex) {
-    if (this.state.phase !== "playing") return;
-    const active = this.state.players[this.state.activeGuesserIndex];
-    if (!active || active.id !== playerId) return;
-    this.state.hoveredSlot = slotIndex;
+  _drawPrompt() {
+    if (this.state.promptDeck.length === 0) {
+      const { prompts } = this.getActivePools();
+      this.state.promptDeck = shuffleArray(prompts);
+      this._pushLog("♻️ Prompt deck reshuffled!");
+    }
+    return this.state.promptDeck.shift();
+  }
+
+  _startNextRound() {
+    this._stopTimer();
+    const handSize = Number(this.state.settings.handSize) || 3;
+    this.state.players.forEach((p) => {
+      const needed = Math.max(0, handSize - p.hand.length);
+      if (needed > 0) p.hand.push(...this._drawResponses(needed));
+    });
+    this.state.roundNumber += 1;
+    this.state.currentPrompt = this._drawPrompt();
+    this.state.submissions = [];
+    this.state.votes = {};
+    this.state.roundWinners = [];
+    this.state.phase = "picking";
+    this._startPhaseTimer();
     this._notify();
   }
 
-  submitGuess(playerId, slotIndex) {
-    if (this.state.phase !== "playing" || !this.state.currentCard) return;
-    const guesser = this.state.players[this.state.activeGuesserIndex];
-    if (!guesser || guesser.id !== playerId) return;
+  rerollHand(playerId) {
+    if (this.state.phase !== "picking") return;
+    const p = this.state.players.find((x) => x.id === playerId);
+    if (!p || p.rerollsLeft <= 0) return;
+    if (this.state.submissions.some((s) => s.playerId === playerId)) return;
+    const handSize = Number(this.state.settings.handSize) || 3;
+    this.state.responseDeck.push(...p.hand);
+    this.state.responseDeck = shuffleArray(this.state.responseDeck);
+    p.hand = this._drawResponses(handSize);
+    p.rerollsLeft -= 1;
+    this._pushLog(`🔄 ${p.avatar} ${p.name} dumped their hand for fresh cards!`);
+    this._notify();
+  }
 
+  submitCard(playerId, cardId) {
+    if (this.state.phase !== "picking") return;
+    const p = this.state.players.find((x) => x.id === playerId);
+    if (!p || this.state.submissions.some((s) => s.playerId === playerId)) return;
+    const idx = p.hand.findIndex((c) => c.id === cardId);
+    if (idx === -1) return;
+    const [card] = p.hand.splice(idx, 1);
+    this.state.submissions.push({ subId: "sub_" + Math.random().toString(36).slice(2, 9), playerId: p.id, card });
+    this._checkPhaseAutoAdvance();
+    this._notify();
+  }
+
+  forceFinishPicking() {
+    if (this.state.phase !== "picking" || this.state.submissions.length === 0) return;
+    this._enterVotingPhase();
+    this._notify();
+  }
+
+  _enterVotingPhase() {
     this._stopTimer();
-    const lane = guesser.lane;
-    const card = this.state.currentCard;
-    const low = slotIndex === 0 ? -Infinity : lane[slotIndex - 1].rating;
-    const high = slotIndex === lane.length ? Infinity : lane[slotIndex].rating;
+    this.state.submissions = shuffleArray(this.state.submissions);
+    this.state.votes = {};
+    this.state.phase = "voting";
+    this._pushLog("🗳️ All cards in! Time to vote on the absolute worst shit.");
+    this._startPhaseTimer();
+  }
 
-    // Ties are ALWAYS generous and count as correct, just like official Shit Happens rules
-    const isCorrect = card.rating >= low && card.rating <= high;
-    const isStealAttempt = this.state.triedPlayerIds.length > 0;
+  submitVote(voterId, subId) {
+    if (this.state.phase !== "voting") return;
+    const voter = this.state.players.find((x) => x.id === voterId);
+    const targetSub = this.state.submissions.find((s) => s.subId === subId);
+    if (!voter || !targetSub) return;
+    if (this.state.submissions.length >= 3 && targetSub.playerId === voterId) return;
+    this.state.votes[voterId] = subId;
+    this._checkPhaseAutoAdvance();
+    this._notify();
+  }
 
-    if (isCorrect) {
-      guesser.lane.splice(slotIndex, 0, card);
-      guesser.lane.sort((a, b) => a.rating - b.rating);
-      guesser.stats.correct += 1;
-      if (isStealAttempt) guesser.stats.steals += 1;
+  forceFinishVoting() {
+    if (this.state.phase !== "voting") return;
+    this._tallyAndRevealResults();
+    this._notify();
+  }
 
-      const won = guesser.lane.length >= this.state.settings.targetCards;
-      this.state.lastResult = {
-        type: isStealAttempt ? "steal" : "correct",
-        playerId: guesser.id,
-        playerName: guesser.name,
-        playerAvatar: guesser.avatar,
-        slotIndex,
-        card,
-        won
-      };
-      this._pushLog(
-        isStealAttempt
-          ? `🚨 STEAL! ${guesser.avatar} ${guesser.name} nailed "${card.title}" (${card.rating})!`
-          : `✅ ${guesser.avatar} ${guesser.name} placed "${card.title}" (${card.rating})!`
-      );
+  _tallyAndRevealResults() {
+    this._stopTimer();
+    const counts = {};
+    this.state.submissions.forEach((s) => { counts[s.subId] = 0; });
+    Object.values(this.state.votes).forEach((subId) => { if (counts[subId] !== undefined) counts[subId] += 1; });
 
-      if (won) {
-        this.state.phase = "gameover";
-        this.state.winnerId = guesser.id;
-        this._pushLog(`🏆 ${guesser.avatar} ${guesser.name} WINS THE GAME with ${guesser.lane.length} cards!`);
-      } else {
-        this.state.phase = "reveal";
+    let maxVotes = 0;
+    Object.values(counts).forEach((c) => { if (c > maxVotes) maxVotes = c; });
+
+    const winners = [];
+    this.state.submissions.forEach((s) => {
+      const v = counts[s.subId] || 0;
+      const author = this.state.players.find((p) => p.id === s.playerId);
+      if (author) author.totalVotes += v;
+      if (maxVotes > 0 && v === maxVotes) {
+        winners.push(s.playerId);
+        if (author) author.score += 1;
       }
-      this._notify();
-      return;
-    }
+    });
 
-    // INCORRECT GUESS
-    guesser.stats.misses += 1;
-    this.state.triedPlayerIds.push(guesser.id);
+    this.state.roundWinners = winners;
+    this.state.phase = "results";
 
-    const canStealPass =
-      this.state.settings.stealEnabled &&
-      this.state.players.length > 1 &&
-      this.state.triedPlayerIds.length < this.state.players.length;
-
-    if (canStealPass) {
-      // Find next player clockwise who hasn't tried yet
-      let nextIdx = (this.state.activeGuesserIndex + 1) % this.state.players.length;
-      let guard = 0;
-      while (this.state.triedPlayerIds.includes(this.state.players[nextIdx].id) && guard < 12) {
-        nextIdx = (nextIdx + 1) % this.state.players.length;
-        guard++;
-      }
-      const nextPlayer = this.state.players[nextIdx];
-      this.state.activeGuesserIndex = nextIdx;
-      this.state.hoveredSlot = null;
-
-      this.state.lastResult = {
-        type: "miss_pass",
-        playerId: guesser.id,
-        playerName: guesser.name,
-        playerAvatar: guesser.avatar,
-        slotIndex,
-        card: null, // KEEP RATING SECRET during steal pass!
-        nextGuesserId: nextPlayer.id,
-        nextGuesserName: nextPlayer.name,
-        nextGuesserAvatar: nextPlayer.avatar
-      };
-      this._pushLog(`❌ ${guesser.name} missed! Card passes to ${nextPlayer.avatar} ${nextPlayer.name} for a STEAL!`);
-      this._startTimer();
-      this._notify();
+    if (winners.length > 0) {
+      const names = winners.map((id) => {
+        const p = this.state.players.find((x) => x.id === id);
+        return p ? `${p.avatar} ${p.name}` : "Someone";
+      }).join(" & ");
+      this._pushLog(`🏆 Round ${this.state.roundNumber} won by ${names} (${maxVotes} vote${maxVotes === 1 ? "" : "s"})!`);
     } else {
-      // Everyone missed (or steal disabled) -> Reveal card & discard
-      this.state.discardCount += 1;
-      this.state.phase = "reveal";
-      this.state.lastResult = {
-        type: "miss_discard",
-        playerId: guesser.id,
-        playerName: guesser.name,
-        playerAvatar: guesser.avatar,
-        slotIndex,
-        card
-      };
-      this._pushLog(`💀 Nobody got it! "${card.title}" was rated ${card.rating} — discarded.`);
+      this._pushLog(`🤷 Round ${this.state.roundNumber} ended with no votes cast.`);
+    }
+
+    const target = Number(this.state.settings.targetScore) || 0;
+    if (target > 0) {
+      const matchWinners = this.state.players.filter((p) => p.score >= target).map((p) => p.id);
+      if (matchWinners.length > 0) this.state.winnerIds = matchWinners;
+    }
+  }
+
+  advanceAfterResults() {
+    if (this.state.phase !== "results") return;
+    if (this.state.winnerIds.length > 0) {
+      this.state.phase = "gameover";
+      const champNames = this.state.winnerIds.map((id) => this.state.players.find((p) => p.id === id)?.name || "Player").join(" & ");
+      this._pushLog(`👑 GAME OVER! ${champNames} won the Misery Crown!`);
       this._notify();
-    }
-  }
-
-  advanceTurn() {
-    if (this.state.phase !== "reveal") return;
-    this.state.turnOwnerIndex = (this.state.turnOwnerIndex + 1) % this.state.players.length;
-    this.state.activeGuesserIndex = this.state.turnOwnerIndex;
-    if (this.state.turnOwnerIndex === 0) {
-      this.state.roundNumber += 1;
-    }
-    this.state.phase = "playing";
-    this.state.lastResult = null;
-    this._drawNextCard();
-    this._notify();
-  }
-
-  _startTimer() {
-    this._stopTimer();
-    const sec = Number(this.state.settings.turnTimerSec) || 0;
-    if (sec <= 0) {
-      this.state.turnEndsAt = null;
       return;
     }
-    this.state.turnEndsAt = Date.now() + sec * 1000;
+    this._startNextRound();
+  }
+
+  _checkPhaseAutoAdvance() {
+    const activePlayers = this.state.players.filter((p) => p.connected);
+    if (activePlayers.length === 0) return;
+    if (this.state.phase === "picking") {
+      const submittedIds = new Set(this.state.submissions.map((s) => s.playerId));
+      if (activePlayers.every((p) => submittedIds.has(p.id)) && this.state.submissions.length > 0) this._enterVotingPhase();
+    } else if (this.state.phase === "voting") {
+      if (activePlayers.every((p) => Boolean(this.state.votes[p.id]))) this._tallyAndRevealResults();
+    }
+  }
+
+  _startPhaseTimer() {
+    this._stopTimer();
+    const sec = Number(this.state.settings.roundTimerSec) || 0;
+    if (sec <= 0) { this.state.phaseEndsAt = null; return; }
+    this.state.phaseEndsAt = Date.now() + sec * 1000;
     this.timerInterval = setInterval(() => {
-      if (this.state.phase !== "playing" || !this.state.turnEndsAt) {
-        this._stopTimer();
-        return;
-      }
-      if (Date.now() >= this.state.turnEndsAt) {
-        // Auto-miss on timeout
-        const active = this.state.players[this.state.activeGuesserIndex];
-        if (active) {
-          this._pushLog(`⏰ ${active.name} ran out of time!`);
-          // Force a guaranteed-miss slot check by passing -1 handled specially
-          this._forceTimeoutMiss(active);
+      if (!this.state.phaseEndsAt) { this._stopTimer(); return; }
+      if (Date.now() >= this.state.phaseEndsAt) {
+        if (this.state.phase === "picking") {
+          const submittedIds = new Set(this.state.submissions.map((s) => s.playerId));
+          this.state.players.forEach((p) => {
+            if (p.connected && !submittedIds.has(p.id) && p.hand.length > 0) {
+              this.submitCard(p.id, p.hand[Math.floor(Math.random() * p.hand.length)].id);
+            }
+          });
+          if (this.state.phase === "picking") { this._enterVotingPhase(); this._notify(); }
+        } else if (this.state.phase === "voting") {
+          this._tallyAndRevealResults(); this._notify();
         }
       }
     }, 500);
   }
 
-  _forceTimeoutMiss(guesser) {
-    this._stopTimer();
-    guesser.stats.misses += 1;
-    this.state.triedPlayerIds.push(guesser.id);
-    const canStealPass =
-      this.state.settings.stealEnabled &&
-      this.state.players.length > 1 &&
-      this.state.triedPlayerIds.length < this.state.players.length;
-
-    if (canStealPass) {
-      let nextIdx = (this.state.activeGuesserIndex + 1) % this.state.players.length;
-      while (this.state.triedPlayerIds.includes(this.state.players[nextIdx].id)) {
-        nextIdx = (nextIdx + 1) % this.state.players.length;
-      }
-      const nextPlayer = this.state.players[nextIdx];
-      this.state.activeGuesserIndex = nextIdx;
-      this.state.lastResult = {
-        type: "miss_pass",
-        playerId: guesser.id,
-        playerName: guesser.name,
-        playerAvatar: guesser.avatar,
-        slotIndex: -1,
-        card: null,
-        nextGuesserId: nextPlayer.id,
-        nextGuesserName: nextPlayer.name,
-        nextGuesserAvatar: nextPlayer.avatar
-      };
-      this._startTimer();
-    } else {
-      this.state.discardCount += 1;
-      this.state.phase = "reveal";
-      this.state.lastResult = {
-        type: "miss_discard",
-        playerId: guesser.id,
-        playerName: guesser.name,
-        playerAvatar: guesser.avatar,
-        slotIndex: -1,
-        card: this.state.currentCard
-      };
-    }
-    this._notify();
-  }
-
   _stopTimer() {
-    if (this.timerInterval) {
-      clearInterval(this.timerInterval);
-      this.timerInterval = null;
-    }
+    if (this.timerInterval) { clearInterval(this.timerInterval); this.timerInterval = null; }
   }
 
   _pushLog(text) {
@@ -412,52 +370,59 @@ export class GameEngine {
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       text
     });
-    if (this.state.log.length > 40) this.state.log.pop();
+    if (this.state.log.length > 45) this.state.log.pop();
   }
 
-  // Returns a safe state snapshot for broadcasting to guests (never leaks hidden card rating or deck!)
-  getPublicState() {
+  getStateForPlayer(viewerId) {
     const s = this.state;
-    const safeCurrentCard = s.currentCard
-      ? s.phase === "playing"
-        ? {
-            id: s.currentCard.id,
-            pack: s.currentCard.pack,
-            emoji: s.currentCard.emoji,
-            title: s.currentCard.title,
-            desc: s.currentCard.desc,
-            rating: null // HIDDEN until reveal!
-          }
-        : { ...s.currentCard }
-      : null;
+    const submittedSet = new Set(s.submissions.map((sub) => sub.playerId));
+    const viewer = s.players.find((p) => p.id === viewerId);
+
+    const safePlayers = s.players.map((p) => ({
+      id: p.id, name: p.name, avatar: p.avatar, isHost: p.isHost, connected: p.connected,
+      score: p.score, totalVotes: p.totalVotes, handCount: p.hand.length,
+      hasSubmitted: submittedSet.has(p.id), hasVoted: Boolean(s.votes[p.id])
+    }));
+
+    let safeSubmissions = [];
+    if (s.phase === "voting") {
+      safeSubmissions = s.submissions.map((sub) => ({
+        subId: sub.subId, card: sub.card, isMine: sub.playerId === viewerId,
+        authorId: null, authorName: null, authorAvatar: null, votes: [], voteCount: 0, isWinner: false
+      }));
+    } else if (s.phase === "results") {
+      safeSubmissions = s.submissions.map((sub) => {
+        const author = s.players.find((p) => p.id === sub.playerId);
+        const voters = Object.entries(s.votes)
+          .filter(([, votedSubId]) => votedSubId === sub.subId)
+          .map(([vId]) => {
+            const vp = s.players.find((p) => p.id === vId);
+            return vp ? { id: vp.id, name: vp.name, avatar: vp.avatar } : null;
+          }).filter(Boolean);
+        return {
+          subId: sub.subId, card: sub.card, isMine: sub.playerId === viewerId,
+          authorId: sub.playerId, authorName: author?.name || "Unknown", authorAvatar: author?.avatar || "💩",
+          votes: voters, voteCount: voters.length, isWinner: s.roundWinners.includes(sub.playerId)
+        };
+      });
+      safeSubmissions.sort((a, b) => b.voteCount - a.voteCount);
+    }
+
+    const mySub = s.submissions.find((sub) => sub.playerId === viewerId);
 
     return {
-      mode: s.mode,
-      roomCode: s.roomCode,
-      phase: s.phase,
-      hostId: s.hostId,
-      settings: s.settings,
-      customCardsCount: s.customCards.length,
-      customCards: s.phase === "lobby" ? s.customCards : [],
-      players: s.players,
-      deckRemaining: s.deck.length,
-      discardCount: s.discardCount,
-      turnOwnerIndex: s.turnOwnerIndex,
-      activeGuesserIndex: s.activeGuesserIndex,
-      triedPlayerIds: s.triedPlayerIds,
-      currentCard: safeCurrentCard,
-      hoveredSlot: s.hoveredSlot,
-      lastResult: s.lastResult,
-      turnEndsAt: s.turnEndsAt,
-      roundNumber: s.roundNumber,
-      winnerId: s.winnerId,
-      log: s.log
+      viewerId, mode: s.mode, roomCode: s.roomCode, phase: s.phase, hostId: s.hostId, settings: s.settings,
+      customPrompts: s.phase === "lobby" ? s.customPrompts : [],
+      customResponses: s.phase === "lobby" ? s.customResponses : [],
+      customPromptsCount: s.customPrompts.length,
+      customResponsesCount: s.customResponses.length,
+      players: safePlayers, roundNumber: s.roundNumber, currentPrompt: s.currentPrompt,
+      myHand: viewer ? viewer.hand : [], myRerollsLeft: viewer ? viewer.rerollsLeft : 0,
+      mySubmittedCard: mySub ? mySub.card : null, myVoteSubId: s.votes[viewerId] || null,
+      submissions: safeSubmissions, roundWinners: s.roundWinners, winnerIds: s.winnerIds,
+      phaseEndsAt: s.phaseEndsAt, log: s.log
     };
   }
 
-  _notify() {
-    if (typeof this.onStateChange === "function") {
-      this.onStateChange(this.getPublicState());
-    }
-  }
+  _notify() { if (typeof this.onStateChange === "function") this.onStateChange(); }
 }

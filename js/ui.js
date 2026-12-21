@@ -1,9 +1,4 @@
-// ============================================================================
-// SHIT HAPPENS ONLINE — MAIN UI & APPLICATION CONTROLLER
-// Connects NetworkManager + GameEngine + SoundEngine to the DOM.
-// ============================================================================
-
-import { PACK_META, getMiseryTier, MASTER_CARDS } from "./cards.js";
+import { PACK_META, MASTER_PROMPTS, MASTER_RESPONSES } from "./cards.js";
 import { NetworkManager, getOrCreatePlayerId } from "./network.js";
 import { GameEngine } from "./game.js";
 import { sound } from "./sound.js";
@@ -16,13 +11,14 @@ class AppController {
     this.myId = getOrCreatePlayerId();
     this.myName = localStorage.getItem("sh_name") || "";
     this.myAvatar = localStorage.getItem("sh_avatar") || AVATARS[Math.floor(Math.random() * AVATARS.length)];
-    this.role = null; // "host" | "guest" | "local"
-    this.publicState = null;
-    this.prevResultKey = null;
-    this.inspectedPlayerId = null; // If user clicks another player's tab to view their lane
+    this.role = null;
+    this.viewState = null;
+    this.selectedCardId = null;
+    this.prevPhaseKey = null;
     this.timerRAF = null;
+    this.localRevealedPlayerId = null;
 
-    this.engine = new GameEngine((state) => this._onHostStateUpdate(state));
+    this.engine = new GameEngine(() => this._onHostStateUpdate());
     this.net = new NetworkManager({
       onStatus: (status, msg) => this._onNetStatus(status, msg),
       onMessage: (data, peerId) => this._onNetMessage(data, peerId),
@@ -49,9 +45,8 @@ class AppController {
     this.$("input-name").value = this.myName;
     this._renderAvatarPicker();
     this._updateMuteBtn();
-    this.$("total-cards-badge").textContent = `${MASTER_CARDS.length} UNCENSORED CARDS`;
+    this.$("total-cards-badge").textContent = `${MASTER_PROMPTS.length} PROMPTS • ${MASTER_RESPONSES.length} DISASTER CARDS`;
 
-    // Auto-fill room code if opened via ?room=XXXXX invite link
     const params = new URLSearchParams(window.location.search);
     const urlRoom = params.get("room");
     if (urlRoom) {
@@ -79,41 +74,25 @@ class AppController {
   }
 
   _bindEvents() {
-    // Top bar controls
-    this.$("btn-mute").addEventListener("click", () => {
-      sound.toggleMute();
-      this._updateMuteBtn();
-    });
-    this.$("btn-rules").addEventListener("click", () => {
-      sound.playClick();
-      this.$("modal-rules").classList.remove("hidden");
-    });
-    this.$("btn-close-rules").addEventListener("click", () => {
-      sound.playClick();
-      this.$("modal-rules").classList.add("hidden");
-    });
-    this.$("modal-rules").addEventListener("click", (e) => {
-      if (e.target === this.$("modal-rules")) this.$("modal-rules").classList.add("hidden");
-    });
+    this.$("btn-mute").addEventListener("click", () => { sound.toggleMute(); this._updateMuteBtn(); });
+    this.$("btn-rules").addEventListener("click", () => { sound.playClick(); this.$("modal-rules").classList.remove("hidden"); });
+    this.$("btn-close-rules").addEventListener("click", () => { sound.playClick(); this.$("modal-rules").classList.add("hidden"); });
+    this.$("modal-rules").addEventListener("click", (e) => { if (e.target === this.$("modal-rules")) this.$("modal-rules").classList.add("hidden"); });
 
-    // Landing actions
     this.$("btn-create-room").addEventListener("click", () => this.handleCreateOnlineRoom());
     this.$("btn-join-room").addEventListener("click", () => this.handleJoinOnlineRoom());
     this.$("btn-play-local").addEventListener("click", () => this.handleStartLocalLobby());
-    this.$("input-room-code").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") this.handleJoinOnlineRoom();
-    });
+    this.$("input-room-code").addEventListener("keydown", (e) => { if (e.key === "Enter") this.handleJoinOnlineRoom(); });
 
-    // Lobby actions
     this.$("btn-copy-code").addEventListener("click", () => {
-      if (!this.publicState?.roomCode) return;
-      navigator.clipboard?.writeText(this.publicState.roomCode).catch(() => {});
+      if (!this.viewState?.roomCode) return;
+      navigator.clipboard?.writeText(this.viewState.roomCode).catch(() => {});
       sound.playClick();
-      this.showToast(`Copied room code: ${this.publicState.roomCode}`, "success");
+      this.showToast(`Copied room code: ${this.viewState.roomCode}`, "success");
     });
     this.$("btn-copy-link").addEventListener("click", () => {
-      if (!this.publicState?.roomCode) return;
-      const url = `${window.location.origin}${window.location.pathname}?room=${this.publicState.roomCode}`;
+      if (!this.viewState?.roomCode) return;
+      const url = `${window.location.origin}${window.location.pathname}?room=${this.viewState.roomCode}`;
       navigator.clipboard?.writeText(url).catch(() => {});
       sound.playClick();
       this.showToast("Invite link copied! Drop it in Discord.", "success");
@@ -121,79 +100,50 @@ class AppController {
     this.$("btn-start-game").addEventListener("click", () => this.handleStartGame());
     this.$("btn-leave-lobby").addEventListener("click", () => this.handleLeaveRoom());
     this.$("btn-add-local-player").addEventListener("click", () => this.handleAddLocalPlayer());
-    this.$("input-local-player").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") this.handleAddLocalPlayer();
-    });
+    this.$("input-local-player").addEventListener("keydown", (e) => { if (e.key === "Enter") this.handleAddLocalPlayer(); });
 
-    // Lobby settings
-    this.$("setting-target").addEventListener("change", (e) => {
-      if (this.role === "host" || this.role === "local") {
-        this.engine.updateSettings({ targetCards: Number(e.target.value) });
-      }
+    this.$("setting-handsize").addEventListener("change", (e) => {
+      if (this.role === "host" || this.role === "local") this.engine.updateSettings({ handSize: Number(e.target.value) });
     });
-    this.$("setting-steal").addEventListener("change", (e) => {
-      if (this.role === "host" || this.role === "local") {
-        this.engine.updateSettings({ stealEnabled: e.target.checked });
-      }
+    this.$("setting-target").addEventListener("change", (e) => {
+      if (this.role === "host" || this.role === "local") this.engine.updateSettings({ targetScore: Number(e.target.value) });
     });
     this.$("setting-timer").addEventListener("change", (e) => {
-      if (this.role === "host" || this.role === "local") {
-        this.engine.updateSettings({ turnTimerSec: Number(e.target.value) });
-      }
+      if (this.role === "host" || this.role === "local") this.engine.updateSettings({ roundTimerSec: Number(e.target.value) });
     });
 
-    // Custom Card Builder
-    this.$("btn-toggle-custom-card").addEventListener("click", () => {
-      sound.playClick();
-      this.$("custom-card-form").classList.toggle("hidden");
-    });
-    this.$("btn-submit-custom-card").addEventListener("click", () => this.handleAddCustomCard());
+    this.$("btn-toggle-custom").addEventListener("click", () => { sound.playClick(); this.$("custom-builder-box").classList.toggle("hidden"); });
+    this.$("btn-add-custom-response").addEventListener("click", () => this.handleAddCustomResponse());
+    this.$("btn-add-custom-prompt").addEventListener("click", () => this.handleAddCustomPrompt());
 
-    // Game actions
-    this.$("btn-next-turn").addEventListener("click", () => this.handleNextTurn());
-    this.$("btn-leave-game").addEventListener("click", () => {
-      if (confirm("Leave the current match and return to home?")) {
-        this.handleLeaveRoom();
-      }
-    });
-    this.$("btn-toggle-log").addEventListener("click", () => {
-      sound.playClick();
-      this.$("side-drawer").classList.toggle("open");
-    });
-    this.$("btn-close-drawer").addEventListener("click", () => {
-      this.$("side-drawer").classList.remove("open");
-    });
+    this.$("btn-lock-card").addEventListener("click", () => this.handleLockInCard());
+    this.$("btn-reroll-hand").addEventListener("click", () => this.handleRerollHand());
+    this.$("btn-host-force").addEventListener("click", () => this.handleHostForceAdvance());
+    this.$("btn-next-round").addEventListener("click", () => this.handleNextRound());
+    this.$("btn-local-reveal").addEventListener("click", () => this.handleLocalReveal());
+    this.$("btn-leave-game").addEventListener("click", () => { if (confirm("Leave the current match and return to home?")) this.handleLeaveRoom(); });
+    this.$("btn-toggle-log").addEventListener("click", () => { sound.playClick(); this.$("side-drawer").classList.toggle("open"); });
+    this.$("btn-close-drawer").addEventListener("click", () => { this.$("side-drawer").classList.remove("open"); });
     this.$("btn-send-chat").addEventListener("click", () => this.handleSendChat());
-    this.$("input-chat").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") this.handleSendChat();
-    });
+    this.$("input-chat").addEventListener("keydown", (e) => { if (e.key === "Enter") this.handleSendChat(); });
 
-    // Emote bar
     const emoteBar = this.$("emote-bar");
     emoteBar.innerHTML = "";
     EMOTES.forEach((em) => {
       const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "emote-btn";
-      btn.textContent = em;
-      btn.title = `Send ${em}`;
+      btn.type = "button"; btn.className = "emote-btn"; btn.textContent = em; btn.title = `Send ${em}`;
       btn.addEventListener("click", () => this.handleSendEmote(em));
       emoteBar.appendChild(btn);
     });
 
-    // Gameover actions
     this.$("btn-play-again").addEventListener("click", () => {
       sound.playClick();
-      if (this.role === "host" || this.role === "local") {
-        this.engine.resetToLobby(true);
-      }
+      if (this.role === "host" || this.role === "local") this.engine.resetToLobby(true);
     });
     this.$("btn-gameover-home").addEventListener("click", () => this.handleLeaveRoom());
   }
 
-  _updateMuteBtn() {
-    this.$("btn-mute").textContent = sound.muted ? "🔇 Muted" : "🔊 Sound";
-  }
+  _updateMuteBtn() { this.$("btn-mute").textContent = sound.muted ? "🔇 Muted" : "🔊 Sound"; }
 
   _getValidatedName() {
     const raw = this.$("input-name").value.trim();
@@ -205,9 +155,7 @@ class AppController {
   }
 
   showScreen(key) {
-    Object.entries(this.screens).forEach(([k, el]) => {
-      el.classList.toggle("hidden", k !== key);
-    });
+    Object.entries(this.screens).forEach(([k, el]) => el.classList.toggle("hidden", k !== key));
   }
 
   showToast(message, type = "info") {
@@ -216,10 +164,7 @@ class AppController {
     toast.className = `toast toast-${type}`;
     toast.textContent = message;
     container.appendChild(toast);
-    setTimeout(() => {
-      toast.classList.add("fade-out");
-      setTimeout(() => toast.remove(), 300);
-    }, 3400);
+    setTimeout(() => { toast.classList.add("fade-out"); setTimeout(() => toast.remove(), 300); }, 3400);
   }
 
   _setLoading(isLoading, label = "") {
@@ -230,8 +175,6 @@ class AppController {
     status.classList.toggle("hidden", !label);
   }
 
-  // ==================== ROOM CREATION / JOINING ====================
-
   async handleCreateOnlineRoom() {
     sound.playClick();
     const name = this._getValidatedName();
@@ -239,11 +182,7 @@ class AppController {
     try {
       const code = await this.net.createRoom();
       this.role = "host";
-      this.engine.initRoom({
-        mode: "online",
-        roomCode: code,
-        hostPlayer: { id: this.myId, name, avatar: this.myAvatar }
-      });
+      this.engine.initRoom({ mode: "online", roomCode: code, hostPlayer: { id: this.myId, name, avatar: this.myAvatar } });
       this._setLoading(false, "");
       this.showToast(`Room ${code} created! Share the code with your friends.`, "success");
     } catch (err) {
@@ -256,20 +195,12 @@ class AppController {
     sound.playClick();
     const name = this._getValidatedName();
     const code = this.$("input-room-code").value.trim().toUpperCase();
-    if (!code) {
-      this.showToast("Enter a room code first!", "error");
-      return;
-    }
+    if (!code) { this.showToast("Enter a room code first!", "error"); return; }
     this._setLoading(true, `Joining room ${code}...`);
     try {
       await this.net.joinRoom(code);
       this.role = "guest";
-      this.net.sendToHost({
-        type: "JOIN",
-        playerId: this.myId,
-        name,
-        avatar: this.myAvatar
-      });
+      this.net.sendToHost({ type: "JOIN", playerId: this.myId, name, avatar: this.myAvatar });
       this._setLoading(false, "");
     } catch (err) {
       this._setLoading(false, "");
@@ -282,12 +213,8 @@ class AppController {
     const name = this._getValidatedName();
     this.net.destroy();
     this.role = "local";
-    this.engine.initRoom({
-      mode: "local",
-      roomCode: "LOCAL",
-      hostPlayer: { id: this.myId, name, avatar: this.myAvatar }
-    });
-    this.showToast("Local Solo / Pass-and-Play ready! Add friends or start solo.", "info");
+    this.engine.initRoom({ mode: "local", roomCode: "LOCAL", hostPlayer: { id: this.myId, name, avatar: this.myAvatar } });
+    this.showToast("Pass-and-Play ready! Add at least 1 more player to start.", "info");
   }
 
   handleAddLocalPlayer() {
@@ -298,9 +225,7 @@ class AppController {
     sound.playClick();
     const res = this.engine.addPlayer({
       id: "local_" + Date.now() + "_" + Math.random().toString(36).slice(2, 5),
-      name,
-      avatar: AVATARS[Math.floor(Math.random() * AVATARS.length)],
-      isHost: false
+      name, avatar: AVATARS[Math.floor(Math.random() * AVATARS.length)], isHost: false
     });
     if (!res.ok) this.showToast(res.error, "error");
     input.value = "";
@@ -310,14 +235,10 @@ class AppController {
     sound.playClick();
     this.net.destroy();
     this.engine._stopTimer();
-    this.role = null;
-    this.publicState = null;
-    this.inspectedPlayerId = null;
+    this.role = null; this.viewState = null; this.selectedCardId = null; this.localRevealedPlayerId = null;
     this.$("net-pill").classList.add("hidden");
     this.showScreen("landing");
   }
-
-  // ==================== NETWORK EVENTS ====================
 
   _onNetStatus(status, msg) {
     const pill = this.$("net-pill");
@@ -327,151 +248,152 @@ class AppController {
   }
 
   _onPeerDisconnect(peerId, playerId) {
-    if (this.role === "host" && playerId) {
-      this.engine.markDisconnected(playerId);
-    } else if (this.role === "guest") {
-      this.showToast("Disconnected from host. Room may have closed.", "error");
-    }
+    if (this.role === "host" && playerId) this.engine.markDisconnected(playerId);
+    else if (this.role === "guest") this.showToast("Disconnected from host. Room may have closed.", "error");
   }
 
   _onNetMessage(data, peerId) {
     if (this.role === "host") {
       switch (data.type) {
         case "JOIN": {
-          const res = this.engine.addPlayer({
-            id: data.playerId,
-            name: data.name,
-            avatar: data.avatar,
-            isHost: false
-          });
-          if (!res.ok) {
-            this.net.sendToPeer(peerId, { type: "JOIN_ERROR", error: res.error });
-          } else {
-            this.net.sendToPeer(peerId, { type: "STATE", state: this.engine.getPublicState() });
-          }
+          const res = this.engine.addPlayer({ id: data.playerId, name: data.name, avatar: data.avatar, isHost: false });
+          if (!res.ok) this.net.sendToPeer(peerId, { type: "JOIN_ERROR", error: res.error });
+          else this.net.sendToPeer(peerId, { type: "STATE", state: this.engine.getStateForPlayer(data.playerId) });
           break;
         }
-        case "HOVER_SLOT":
-          this.engine.setHoveredSlot(data.playerId, data.slotIndex);
-          break;
-        case "GUESS":
-          this.engine.submitGuess(data.playerId, data.slotIndex);
-          break;
-        case "NEXT_TURN":
-          if (this.engine.state.phase === "reveal") {
-            this.engine.advanceTurn();
-          }
-          break;
-        case "ADD_CUSTOM_CARD":
-          this.engine.addCustomCard(data.card);
-          break;
-        case "EMOTE":
-          this._spawnFloatingEmote(data.emoji, data.senderName);
-          this.net.broadcast(data, peerId);
-          break;
-        case "CHAT":
-          this.engine._pushLog(`💬 ${data.senderName}: ${String(data.text || "").slice(0, 140)}`);
-          this.engine._notify();
-          break;
+        case "SUBMIT_CARD": this.engine.submitCard(data.playerId, data.cardId); break;
+        case "REROLL_HAND": this.engine.rerollHand(data.playerId); break;
+        case "VOTE": this.engine.submitVote(data.playerId, data.subId); break;
+        case "NEXT_ROUND": this.engine.advanceAfterResults(); break;
+        case "ADD_CUSTOM_RESPONSE": this.engine.addCustomResponse(data.card); break;
+        case "ADD_CUSTOM_PROMPT": this.engine.addCustomPrompt(data.prompt); break;
+        case "EMOTE": this._spawnFloatingEmote(data.emoji, data.senderName); this.net.broadcast(data, peerId); break;
+        case "CHAT": this.engine._pushLog(`💬 ${data.senderName}: ${String(data.text || "").slice(0, 140)}`); this.engine._notify(); break;
       }
       return;
     }
-
-    // Guest message handlers
     if (this.role === "guest") {
       switch (data.type) {
-        case "STATE":
-          this._applyState(data.state);
-          break;
-        case "JOIN_ERROR":
-          this.showToast(data.error || "Could not join room.", "error");
-          this.handleLeaveRoom();
-          break;
-        case "KICKED":
-          this.showToast(data.reason || "You were kicked by the host.", "error");
-          this.handleLeaveRoom();
-          break;
-        case "EMOTE":
-          this._spawnFloatingEmote(data.emoji, data.senderName);
-          break;
+        case "STATE": this._applyState(data.state); break;
+        case "JOIN_ERROR": this.showToast(data.error || "Could not join room.", "error"); this.handleLeaveRoom(); break;
+        case "KICKED": this.showToast(data.reason || "You were removed by the host.", "error"); this.handleLeaveRoom(); break;
+        case "EMOTE": this._spawnFloatingEmote(data.emoji, data.senderName); break;
       }
     }
   }
 
-  _onHostStateUpdate(publicState) {
+  _onHostStateUpdate() {
     if (this.role === "host") {
-      this.net.broadcast({ type: "STATE", state: publicState });
+      this.engine.state.players.forEach((p) => {
+        if (p.id !== this.myId && p.connected) {
+          this.net.sendToPlayer(p.id, { type: "STATE", state: this.engine.getStateForPlayer(p.id) });
+        }
+      });
+      this._applyState(this.engine.getStateForPlayer(this.myId));
+      return;
     }
-    this._applyState(publicState);
+    if (this.role === "local") {
+      const activeLocalId = this._getCurrentLocalActorId();
+      this._applyState(this.engine.getStateForPlayer(activeLocalId));
+    }
   }
 
-  // ==================== ACTIONS ====================
+  _getCurrentLocalActorId() {
+    const s = this.engine.state;
+    if (s.phase === "picking") {
+      const submitted = new Set(s.submissions.map((x) => x.playerId));
+      const next = s.players.find((p) => !submitted.has(p.id));
+      return next ? next.id : this.myId;
+    }
+    if (s.phase === "voting") {
+      const next = s.players.find((p) => !s.votes[p.id]);
+      return next ? next.id : this.myId;
+    }
+    return this.myId;
+  }
 
   handleStartGame() {
     sound.playClick();
     if (this.role !== "host" && this.role !== "local") return;
+    this.localRevealedPlayerId = null;
     const res = this.engine.startGame();
-    if (!res.ok) {
-      this.showToast(res.error, "error");
-    } else {
-      sound.playCardFlip();
-    }
+    if (!res.ok) this.showToast(res.error, "error");
+    else sound.playRevealPhase();
   }
 
-  handleAddCustomCard() {
-    const title = this.$("cc-title").value.trim();
-    const desc = this.$("cc-desc").value.trim();
-    const rating = Number(this.$("cc-rating").value);
-    const emoji = this.$("cc-emoji").value.trim() || "🃏";
-    if (!title || Number.isNaN(rating) || rating < 1 || rating > 100) {
-      this.showToast("Enter a title and a Misery Index between 1 and 100.", "error");
-      return;
-    }
+  handleAddCustomResponse() {
+    const text = this.$("cr-text").value.trim();
+    const emoji = this.$("cr-emoji").value.trim() || "🃏";
+    if (!text) { this.showToast("Type a disaster card phrase first!", "error"); return; }
     sound.playClick();
-    const card = { title, desc, rating, emoji };
-    if (this.role === "host" || this.role === "local") {
-      this.engine.addCustomCard(card);
-    } else if (this.role === "guest") {
-      this.net.sendToHost({ type: "ADD_CUSTOM_CARD", playerId: this.myId, card });
-    }
-    this.$("cc-title").value = "";
-    this.$("cc-desc").value = "";
-    this.$("cc-rating").value = "";
-    this.showToast("Custom card added to the deck!", "success");
+    const card = { text, emoji };
+    if (this.role === "host" || this.role === "local") this.engine.addCustomResponse(card);
+    else if (this.role === "guest") this.net.sendToHost({ type: "ADD_CUSTOM_RESPONSE", playerId: this.myId, card });
+    this.$("cr-text").value = "";
+    this.showToast("Custom disaster card added!", "success");
   }
 
-  handleHoverSlot(slotIndex) {
-    if (!this.publicState || this.publicState.phase !== "playing") return;
-    if (this.role === "local") {
-      const active = this.publicState.players[this.publicState.activeGuesserIndex];
-      if (active) this.engine.setHoveredSlot(active.id, slotIndex);
-    } else if (this.role === "host") {
-      this.engine.setHoveredSlot(this.myId, slotIndex);
-    } else if (this.role === "guest") {
-      this.net.sendToHost({ type: "HOVER_SLOT", playerId: this.myId, slotIndex });
-    }
-  }
-
-  handleSubmitGuess(slotIndex) {
-    if (!this.publicState || this.publicState.phase !== "playing") return;
+  handleAddCustomPrompt() {
+    const text = this.$("cp-text").value.trim();
+    if (!text) { this.showToast("Type a prompt setup first!", "error"); return; }
     sound.playClick();
-    if (this.role === "local") {
-      const active = this.publicState.players[this.publicState.activeGuesserIndex];
-      if (active) this.engine.submitGuess(active.id, slotIndex);
-    } else if (this.role === "host") {
-      this.engine.submitGuess(this.myId, slotIndex);
-    } else if (this.role === "guest") {
-      this.net.sendToHost({ type: "GUESS", playerId: this.myId, slotIndex });
-    }
+    const prompt = { text };
+    if (this.role === "host" || this.role === "local") this.engine.addCustomPrompt(prompt);
+    else if (this.role === "guest") this.net.sendToHost({ type: "ADD_CUSTOM_PROMPT", playerId: this.myId, prompt });
+    this.$("cp-text").value = "";
+    this.showToast("Custom prompt added!", "success");
   }
 
-  handleNextTurn() {
-    sound.playCardFlip();
-    if (this.role === "host" || this.role === "local") {
-      this.engine.advanceTurn();
-    } else if (this.role === "guest") {
-      this.net.sendToHost({ type: "NEXT_TURN", playerId: this.myId });
-    }
+  handleLocalReveal() {
+    sound.playClick();
+    if (this.viewState) { this.localRevealedPlayerId = this.viewState.viewerId; this._renderGame(this.viewState); }
+  }
+
+  handleSelectHandCard(cardId) {
+    sound.playClick();
+    this.selectedCardId = this.selectedCardId === cardId ? null : cardId;
+    this._renderGame(this.viewState);
+  }
+
+  handleLockInCard() {
+    if (!this.selectedCardId || !this.viewState) return;
+    sound.playLockIn();
+    const cardId = this.selectedCardId;
+    this.selectedCardId = null;
+    if (this.role === "local") { this.localRevealedPlayerId = null; this.engine.submitCard(this.viewState.viewerId, cardId); }
+    else if (this.role === "host") this.engine.submitCard(this.myId, cardId);
+    else if (this.role === "guest") this.net.sendToHost({ type: "SUBMIT_CARD", playerId: this.myId, cardId });
+  }
+
+  handleRerollHand() {
+    if (!this.viewState || this.viewState.myRerollsLeft <= 0) return;
+    sound.playRevealPhase();
+    this.selectedCardId = null;
+    if (this.role === "local") this.engine.rerollHand(this.viewState.viewerId);
+    else if (this.role === "host") this.engine.rerollHand(this.myId);
+    else if (this.role === "guest") this.net.sendToHost({ type: "REROLL_HAND", playerId: this.myId });
+  }
+
+  handleVoteSubmission(subId) {
+    if (!this.viewState || this.viewState.phase !== "voting") return;
+    sound.playVote();
+    if (this.role === "local") { this.localRevealedPlayerId = null; this.engine.submitVote(this.viewState.viewerId, subId); }
+    else if (this.role === "host") this.engine.submitVote(this.myId, subId);
+    else if (this.role === "guest") this.net.sendToHost({ type: "VOTE", playerId: this.myId, subId });
+  }
+
+  handleHostForceAdvance() {
+    if (this.role !== "host" && this.role !== "local") return;
+    sound.playClick();
+    if (this.engine.state.phase === "picking") this.engine.forceFinishPicking();
+    else if (this.engine.state.phase === "voting") this.engine.forceFinishVoting();
+  }
+
+  handleNextRound() {
+    sound.playRevealPhase();
+    this.selectedCardId = null; this.localRevealedPlayerId = null;
+    if (this.role === "host" || this.role === "local") this.engine.advanceAfterResults();
+    else if (this.role === "guest") this.net.sendToHost({ type: "NEXT_ROUND", playerId: this.myId });
   }
 
   handleSendEmote(emoji) {
@@ -507,35 +429,20 @@ class AppController {
     setTimeout(() => el.remove(), 2200);
   }
 
-  // ==================== STATE RENDERING ====================
-
   _applyState(state) {
-    this.publicState = state;
-
-    // Trigger sound effects on new turn results
-    if (state.lastResult) {
-      const key = `${state.roundNumber}-${state.lastResult.type}-${state.lastResult.playerId}-${state.lastResult.card?.id || state.lastResult.nextGuesserId}`;
-      if (key !== this.prevResultKey) {
-        this.prevResultKey = key;
-        if (state.lastResult.won) sound.playVictory();
-        else if (state.lastResult.type === "correct" || state.lastResult.type === "steal") sound.playSuccess();
-        else if (state.lastResult.type === "miss_pass") sound.playStealAlert();
-        else if (state.lastResult.type === "miss_discard") sound.playFail();
-      }
-    } else {
-      this.prevResultKey = null;
+    this.viewState = state;
+    const phaseKey = `${state.roundNumber}-${state.phase}`;
+    if (phaseKey !== this.prevPhaseKey) {
+      this.prevPhaseKey = phaseKey;
+      this.selectedCardId = null;
+      if (state.phase === "voting") sound.playRevealPhase();
+      else if (state.phase === "results") sound.playRoundWin();
+      else if (state.phase === "gameover") sound.playVictory();
     }
 
-    if (state.phase === "lobby") {
-      this.showScreen("lobby");
-      this._renderLobby(state);
-    } else if (state.phase === "playing" || state.phase === "reveal") {
-      this.showScreen("game");
-      this._renderGame(state);
-    } else if (state.phase === "gameover") {
-      this.showScreen("gameover");
-      this._renderGameOver(state);
-    }
+    if (state.phase === "lobby") { this.showScreen("lobby"); this._renderLobby(state); }
+    else if (state.phase === "picking" || state.phase === "voting" || state.phase === "results") { this.showScreen("game"); this._renderGame(state); }
+    else if (state.phase === "gameover") { this.showScreen("gameover"); this._renderGameOver(state); }
   }
 
   _renderLobby(state) {
@@ -544,207 +451,175 @@ class AppController {
     this.$("lobby-online-share").classList.toggle("hidden", state.mode === "local");
     this.$("local-add-player-box").classList.toggle("hidden", state.mode !== "local");
 
-    // Players list
     const list = this.$("lobby-players");
     list.innerHTML = "";
     state.players.forEach((p) => {
       const row = document.createElement("div");
       row.className = "lobby-player-item";
-      row.innerHTML = `
-        <div class="lp-left">
-          <span class="lp-avatar">${p.avatar}</span>
-          <span class="lp-name">${this._esc(p.name)}</span>
-          ${p.isHost ? '<span class="badge badge-yellow">HOST</span>' : ""}
-          ${p.id === this.myId ? '<span class="badge badge-dim">YOU</span>' : ""}
-        </div>
-      `;
+      row.innerHTML = `<div class="lp-left"><span class="lp-avatar">${p.avatar}</span><span class="lp-name">${this._esc(p.name)}</span>${p.isHost ? '<span class="badge badge-yellow">HOST</span>' : ""}${p.id === this.myId && state.mode === "online" ? '<span class="badge badge-dim">YOU</span>' : ""}</div>`;
       if (isHostOrLocal && !p.isHost) {
         const kick = document.createElement("button");
-        kick.className = "btn-icon-danger";
-        kick.textContent = "✕";
-        kick.title = "Remove player";
-        kick.addEventListener("click", () => {
-          if (this.role === "host") this.net.kickPlayer(p.id);
-          this.engine.removePlayer(p.id);
-        });
+        kick.className = "btn-icon-danger"; kick.textContent = "✕"; kick.title = "Remove player";
+        kick.addEventListener("click", () => { if (this.role === "host") this.net.kickPlayer(p.id); this.engine.removePlayer(p.id); });
         row.appendChild(kick);
       }
       list.appendChild(row);
     });
-    this.$("lobby-player-count").textContent = `${state.players.length}/10`;
+    this.$("lobby-player-count").textContent = `${state.players.length}/12`;
 
-    // Settings controls
-    this.$("setting-target").value = String(state.settings.targetCards);
-    this.$("setting-steal").checked = Boolean(state.settings.stealEnabled);
-    this.$("setting-timer").value = String(state.settings.turnTimerSec);
+    this.$("setting-handsize").value = String(state.settings.handSize);
+    this.$("setting-target").value = String(state.settings.targetScore);
+    this.$("setting-timer").value = String(state.settings.roundTimerSec);
+    this.$("setting-handsize").disabled = !isHostOrLocal;
     this.$("setting-target").disabled = !isHostOrLocal;
-    this.$("setting-steal").disabled = !isHostOrLocal;
     this.$("setting-timer").disabled = !isHostOrLocal;
 
-    // Pack toggles
     const packsBox = this.$("lobby-packs");
     packsBox.innerHTML = "";
-    let totalEnabledCards = state.customCardsCount || 0;
+    let totalP = state.customPromptsCount || 0;
+    let totalR = state.customResponsesCount || 0;
     Object.values(PACK_META).forEach((pack) => {
       const enabled = state.settings.enabledPacks.includes(pack.id);
-      const count = MASTER_CARDS.filter((c) => c.pack === pack.id).length;
-      if (enabled) totalEnabledCards += count;
+      const pCount = MASTER_PROMPTS.filter((p) => p.pack === pack.id).length;
+      const rCount = MASTER_RESPONSES.filter((r) => r.pack === pack.id).length;
+      if (enabled) { totalP += pCount; totalR += rCount; }
 
       const label = document.createElement("label");
       label.className = `pack-chip ${enabled ? "active" : ""} ${!isHostOrLocal ? "readonly" : ""}`;
-      label.innerHTML = `
-        <input type="checkbox" ${enabled ? "checked" : ""} ${!isHostOrLocal ? "disabled" : ""} />
-        <span class="pack-emoji">${pack.emoji}</span>
-        <div class="pack-info">
-          <div class="pack-name">${pack.name} <span class="pack-count">(${count})</span></div>
-          <div class="pack-desc">${pack.desc}</div>
-        </div>
-      `;
+      label.innerHTML = `<input type="checkbox" ${enabled ? "checked" : ""} ${!isHostOrLocal ? "disabled" : ""} /><span class="pack-emoji">${pack.emoji}</span><div class="pack-info"><div class="pack-name">${pack.name} <span class="pack-count">(${pCount} prompts / ${rCount} cards)</span></div><div class="pack-desc">${pack.desc}</div></div>`;
       if (isHostOrLocal) {
         label.querySelector("input").addEventListener("change", (e) => {
           sound.playClick();
           const cur = new Set(state.settings.enabledPacks);
           if (e.target.checked) cur.add(pack.id);
           else if (cur.size > 1) cur.delete(pack.id);
-          else {
-            e.target.checked = true;
-            this.showToast("Keep at least one pack enabled!", "error");
-            return;
-          }
+          else { e.target.checked = true; this.showToast("Keep at least one pack enabled!", "error"); return; }
           this.engine.updateSettings({ enabledPacks: Array.from(cur) });
         });
       }
       packsBox.appendChild(label);
     });
-    this.$("lobby-deck-count").textContent = `${totalEnabledCards} cards in deck`;
+    this.$("lobby-deck-count").textContent = `${totalP} prompts • ${totalR} cards`;
 
-    // Custom cards list
-    const ccList = this.$("custom-cards-list");
+    const ccList = this.$("custom-items-list");
     ccList.innerHTML = "";
-    (state.customCards || []).forEach((c) => {
+    (state.customPrompts || []).forEach((p) => {
       const pill = document.createElement("div");
       pill.className = "custom-card-pill";
-      pill.innerHTML = `<span>${c.emoji} <b>${c.rating}</b> — ${this._esc(c.title)}</span>`;
+      pill.innerHTML = `<span>📝 <b>PROMPT:</b> ${this._esc(p.text)}</span>`;
       if (isHostOrLocal) {
-        const rm = document.createElement("button");
-        rm.textContent = "✕";
-        rm.className = "btn-icon-danger";
-        rm.addEventListener("click", () => this.engine.removeCustomCard(c.id));
+        const rm = document.createElement("button"); rm.textContent = "✕"; rm.className = "btn-icon-danger";
+        rm.addEventListener("click", () => this.engine.removeCustomPrompt(p.id));
+        pill.appendChild(rm);
+      }
+      ccList.appendChild(pill);
+    });
+    (state.customResponses || []).forEach((c) => {
+      const pill = document.createElement("div");
+      pill.className = "custom-card-pill";
+      pill.innerHTML = `<span>${c.emoji} <b>CARD:</b> ${this._esc(c.text)}</span>`;
+      if (isHostOrLocal) {
+        const rm = document.createElement("button"); rm.textContent = "✕"; rm.className = "btn-icon-danger";
+        rm.addEventListener("click", () => this.engine.removeCustomResponse(c.id));
         pill.appendChild(rm);
       }
       ccList.appendChild(pill);
     });
 
-    // Start button visibility
     const startBtn = this.$("btn-start-game");
     const waitMsg = this.$("guest-wait-msg");
     if (isHostOrLocal) {
-      startBtn.classList.remove("hidden");
-      waitMsg.classList.add("hidden");
-      startBtn.textContent =
-        state.mode === "local" && state.players.length === 1
-          ? "START SOLO RUN 🔥"
-          : `START GAME (${state.players.length} PLAYERS) 🔥`;
+      startBtn.classList.remove("hidden"); waitMsg.classList.add("hidden");
+      startBtn.textContent = `START GAME (${state.players.length} PLAYERS • ${state.settings.handSize}-CARD HANDS) 🔥`;
     } else {
-      startBtn.classList.add("hidden");
-      waitMsg.classList.remove("hidden");
+      startBtn.classList.add("hidden"); waitMsg.classList.remove("hidden");
     }
   }
 
   _renderGame(state) {
-    const activeGuesser = state.players[state.activeGuesserIndex];
-    const isMyTurn =
-      state.phase === "playing" &&
-      activeGuesser &&
-      (this.role === "local" || activeGuesser.id === this.myId);
-    const isStealPhase = state.triedPlayerIds.length > 0 && state.phase === "playing";
+    const viewer = state.players.find((p) => p.id === state.viewerId);
 
-    // Header stats
     this.$("game-round").textContent = `ROUND ${state.roundNumber}`;
-    this.$("game-deck-left").textContent = `DECK: ${state.deckRemaining}`;
-    this.$("game-target-info").textContent = `FIRST TO ${state.settings.targetCards}`;
+    this.$("game-hand-badge").textContent = `HAND SIZE: ${state.settings.handSize}`;
+    this.$("game-target-info").textContent = state.settings.targetScore ? `FIRST TO ${state.settings.targetScore} PTS` : "ENDLESS MODE";
+    this._updateTimerDisplay(state.phaseEndsAt, state.phase === "picking" || state.phase === "voting");
 
-    // Turn Banner
-    const banner = this.$("turn-banner");
-    banner.className = "turn-banner";
-    if (state.phase === "reveal" && state.lastResult) {
-      const r = state.lastResult;
-      if (r.type === "steal") {
-        banner.classList.add("banner-steal");
-        banner.innerHTML = `🚨 <b>STEAL!</b> ${r.playerAvatar} ${this._esc(r.playerName)} nailed it! Misery Index: <b>${r.card.rating}</b>`;
-      } else if (r.type === "correct") {
-        banner.classList.add("banner-success");
-        banner.innerHTML = `✅ <b>NAILED IT!</b> ${r.playerAvatar} ${this._esc(r.playerName)} scored the card! Misery Index: <b>${r.card.rating}</b>`;
-      } else {
-        banner.classList.add("banner-fail");
-        banner.innerHTML = `💀 <b>NOBODY GOT IT!</b> Rated <b>${r.card.rating}</b> — card discarded.`;
-      }
-    } else if (isStealPhase) {
-      banner.classList.add("banner-steal");
-      banner.innerHTML = isMyTurn
-        ? `🚨 <b>STEAL CHANCE!</b> ${state.lastResult?.playerName || "Previous player"} missed — place it in YOUR lane!`
-        : `🚨 <b>STEAL PHASE!</b> ${activeGuesser.avatar} ${this._esc(activeGuesser.name)} gets a shot to steal this card!`;
-    } else if (activeGuesser) {
-      banner.classList.add(isMyTurn ? "banner-your-turn" : "banner-watch");
-      banner.innerHTML = isMyTurn
-        ? `⚡ <b>YOUR TURN${this.role === "local" ? ` (${this._esc(activeGuesser.name)})` : ""}!</b> Click a glowing slot in the Shit Lane below.`
-        : `👀 Watching <b>${activeGuesser.avatar} ${this._esc(activeGuesser.name)}</b> sweat over their placement...`;
-    }
-
-    // Turn Timer
-    this._updateTimerDisplay(state.turnEndsAt, state.phase === "playing");
-
-    // Mystery Card Stage
-    this._renderMysteryCard(state);
-
-    // Next Turn button (visible during reveal)
-    const nextBtn = this.$("btn-next-turn");
-    if (state.phase === "reveal") {
-      nextBtn.classList.remove("hidden");
-      nextBtn.textContent = "DRAW NEXT CARD →";
-    } else {
-      nextBtn.classList.add("hidden");
-    }
-
-    // Player Roster Strip (clickable to inspect anyone's lane)
     const strip = this.$("players-strip");
     strip.innerHTML = "";
-    // Default inspected lane to active guesser when turn changes, unless user explicitly clicked someone else
-    const viewedId =
-      this.inspectedPlayerId && state.players.some((p) => p.id === this.inspectedPlayerId)
-        ? this.inspectedPlayerId
-        : activeGuesser?.id;
-    // Always snap back to active guesser if it's YOUR turn!
-    const effectiveViewedId = isMyTurn ? activeGuesser.id : viewedId;
-    if (isMyTurn) this.inspectedPlayerId = null;
+    state.players.forEach((p) => {
+      let statusIcon = "";
+      if (state.phase === "picking") statusIcon = p.hasSubmitted ? "✅ Locked" : "⏳ Picking";
+      else if (state.phase === "voting") statusIcon = p.hasVoted ? "🗳️ Voted" : "🤔 Voting";
+      else if (state.phase === "results") statusIcon = state.roundWinners.includes(p.id) ? "🏆 +1 PT!" : "";
 
-    state.players.forEach((p, idx) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      const isActive = idx === state.activeGuesserIndex && state.phase === "playing";
-      const isViewing = p.id === effectiveViewedId;
-      const tried = state.triedPlayerIds.includes(p.id);
-      chip.className = `player-chip ${isActive ? "is-active" : ""} ${isViewing ? "is-viewing" : ""} ${!p.connected ? "is-offline" : ""}`;
-      chip.innerHTML = `
-        <span class="pc-avatar">${p.avatar}</span>
-        <div class="pc-meta">
-          <div class="pc-name">${this._esc(p.name)}${p.id === this.myId && state.mode === "online" ? " (You)" : ""}</div>
-          <div class="pc-score">${p.lane.length} / ${state.settings.targetCards} cards ${tried ? "❌" : ""}</div>
-        </div>
-      `;
-      chip.addEventListener("click", () => {
-        sound.playClick();
-        this.inspectedPlayerId = p.id === activeGuesser?.id ? null : p.id;
-        this._renderGame(this.publicState);
-      });
+      const chip = document.createElement("div");
+      chip.className = `player-chip ${p.id === state.viewerId ? "is-me" : ""} ${state.roundWinners.includes(p.id) && state.phase === "results" ? "is-winner" : ""} ${!p.connected ? "is-offline" : ""}`;
+      chip.innerHTML = `<span class="pc-avatar">${p.avatar}</span><div class="pc-meta"><div class="pc-name">${this._esc(p.name)}${p.id === this.myId && state.mode === "online" ? " (You)" : ""}</div><div class="pc-score"><b>${p.score} pts</b> ${statusIcon ? `• ${statusIcon}` : ""}</div></div>`;
       strip.appendChild(chip);
     });
 
-    // Shit Lane Display
-    const viewedPlayer = state.players.find((p) => p.id === effectiveViewedId) || activeGuesser;
-    this._renderShitLane(state, viewedPlayer, isMyTurn && viewedPlayer.id === activeGuesser.id);
+    const previewCard =
+      state.phase === "picking" && this.selectedCardId
+        ? state.myHand.find((c) => c.id === this.selectedCardId)
+        : state.phase === "picking" && state.mySubmittedCard
+        ? state.mySubmittedCard
+        : null;
 
-    // Event Log
+    this._renderPromptCard(state.currentPrompt, previewCard);
+
+    const needsLocalCurtain =
+      this.role === "local" &&
+      (state.phase === "picking" || state.phase === "voting") &&
+      this.localRevealedPlayerId !== state.viewerId;
+
+    this.$("local-curtain").classList.toggle("hidden", !needsLocalCurtain);
+    if (needsLocalCurtain && viewer) {
+      this.$("local-curtain-title").textContent = `Pass the screen to ${viewer.avatar} ${viewer.name}`;
+      this.$("local-curtain-sub").textContent = state.phase === "picking"
+        ? "Click below to secretly view your hand and pick your card."
+        : "Click below to secretly cast your vote for the worst shit.";
+    }
+
+    const showPicking = state.phase === "picking" && !needsLocalCurtain;
+    const showTable = (state.phase === "voting" || state.phase === "results") && !needsLocalCurtain;
+    this.$("section-picking").classList.toggle("hidden", !showPicking);
+    this.$("section-table").classList.toggle("hidden", !showTable);
+
+    const forceBtn = this.$("btn-host-force");
+    const showForce = this.role === "host" && ((state.phase === "picking" && state.submissions.length > 0) || state.phase === "voting");
+    forceBtn.classList.toggle("hidden", !showForce);
+    if (showForce) forceBtn.textContent = state.phase === "picking" ? "⚡ Force Reveal Cards" : "⚡ Force Tally Votes";
+
+    const banner = this.$("phase-banner");
+    banner.className = "turn-banner";
+    if (state.phase === "picking") {
+      if (viewer?.hasSubmitted) {
+        banner.classList.add("banner-watch");
+        banner.innerHTML = "✅ <b>Card locked in!</b> Waiting for the rest of the room to choose their disaster...";
+      } else {
+        banner.classList.add("banner-your-turn");
+        banner.innerHTML = `⚡ <b>PICK YOUR WORST CARD${this.role === "local" && viewer ? ` (${this._esc(viewer.name)})` : ""}!</b> Click a card below to preview it in the prompt, then lock it in.`;
+      }
+    } else if (state.phase === "voting") {
+      if (state.myVoteSubId) {
+        banner.classList.add("banner-watch");
+        banner.innerHTML = "🗳️ <b>Vote cast!</b> Waiting for everyone else to decide whose shit is worst...";
+      } else {
+        banner.classList.add("banner-steal");
+        banner.innerHTML = `🗳️ <b>OUT-MISERY VOTE${this.role === "local" && viewer ? ` (${this._esc(viewer.name)})` : ""}!</b> Read the anonymous submissions and vote for the absolute worst one.`;
+      }
+    } else if (state.phase === "results") {
+      banner.classList.add("banner-success");
+      const winnerNames = state.roundWinners.map((id) => {
+        const p = state.players.find((x) => x.id === id);
+        return p ? `${p.avatar} ${this._esc(p.name)}` : "";
+      }).filter(Boolean).join(" & ");
+      banner.innerHTML = winnerNames ? `🏆 <b>ROUND WINNER: ${winnerNames}!</b> (+1 Misery Point)` : "🤷 <b>Round finished!</b> Nobody received votes.";
+    }
+
+    if (showPicking) this._renderPickingHand(state, viewer);
+    if (showTable) this._renderTableSubmissions(state);
+
     const logEl = this.$("game-log-list");
     logEl.innerHTML = "";
     state.log.forEach((entry) => {
@@ -755,151 +630,136 @@ class AppController {
     });
   }
 
-  _renderMysteryCard(state) {
-    const card = state.currentCard;
-    const cardEl = this.$("mystery-card");
-    if (!card) {
-      cardEl.innerHTML = "";
+  _renderPromptCard(prompt, previewCard) {
+    const el = this.$("prompt-card");
+    if (!prompt) { el.innerHTML = ""; return; }
+    const packInfo = PACK_META[prompt.pack] || { name: "Custom Prompt", emoji: "📝" };
+    const safeText = this._esc(prompt.text);
+    const fillHtml = previewCard
+      ? `<span class="prompt-fill filled">${previewCard.emoji || ""} ${this._esc(previewCard.text)}</span>`
+      : `<span class="prompt-fill empty">_____________</span>`;
+    el.innerHTML = `<div class="pc-top"><span class="mc-pack">${packInfo.emoji} ${packInfo.name.toUpperCase()} PROMPT</span><span class="badge badge-yellow">FILL THE BLANK</span></div><h2 class="prompt-text">${safeText.replace("_____", fillHtml)}</h2>`;
+  }
+
+  _renderPickingHand(state, viewer) {
+    const lockedBox = this.$("locked-in-box");
+    const handArea = this.$("hand-area");
+    const hasSubmitted = Boolean(viewer?.hasSubmitted);
+    lockedBox.classList.toggle("hidden", !hasSubmitted);
+    handArea.classList.toggle("hidden", hasSubmitted);
+
+    if (hasSubmitted) {
+      const card = state.mySubmittedCard;
+      this.$("locked-card-preview").innerHTML = card
+        ? `<div class="locked-emoji">${card.emoji || "💩"}</div><div class="locked-text">${this._esc(card.text)}</div>`
+        : "";
       return;
     }
-    const isRevealed = state.phase === "reveal" && card.rating !== null;
-    const packInfo = PACK_META[card.pack] || { name: "Custom Card", emoji: "🃏" };
-    const tier = isRevealed ? getMiseryTier(card.rating) : null;
 
-    cardEl.className = `mystery-card ${isRevealed ? "is-revealed " + tier.className : "is-hidden-rating"}`;
-    cardEl.innerHTML = `
-      <div class="mc-top">
-        <span class="mc-pack">${packInfo.emoji} ${packInfo.name.toUpperCase()}</span>
-        <span class="mc-rating-badge ${isRevealed ? "revealed" : ""}">
-          ${isRevealed ? card.rating : "??"}
-        </span>
-      </div>
-      <div class="mc-emoji">${card.emoji || "💩"}</div>
-      <h2 class="mc-title">${this._esc(card.title)}</h2>
-      <p class="mc-desc">${this._esc(card.desc)}</p>
-      <div class="mc-meter-wrap">
-        <div class="mc-meter-bar">
-          <div class="mc-meter-fill" style="width: ${isRevealed ? card.rating : 0}%; background: ${isRevealed ? tier.color : "#FFD60A"}"></div>
-        </div>
-        <div class="mc-meter-label">
-          ${isRevealed ? `MISERY INDEX: ${card.rating} / 100 — ${tier.label}` : "MISERY INDEX HIDDEN — WHERE DOES THIS LAND?"}
-        </div>
-      </div>
-    `;
+    const rerollBtn = this.$("btn-reroll-hand");
+    rerollBtn.disabled = state.myRerollsLeft <= 0;
+    rerollBtn.textContent = state.myRerollsLeft > 0 ? `🔄 Dump Hand (${state.myRerollsLeft} left)` : "🔄 Dump Hand (Used)";
+
+    const lockBtn = this.$("btn-lock-card");
+    lockBtn.disabled = !this.selectedCardId;
+    lockBtn.textContent = this.selectedCardId ? "LOCK IN THIS CARD 🔥" : "SELECT A CARD BELOW";
+
+    const grid = this.$("hand-grid");
+    grid.innerHTML = "";
+    state.myHand.forEach((card) => {
+      const packInfo = PACK_META[card.pack] || { name: "Custom", emoji: "🃏" };
+      const isSelected = card.id === this.selectedCardId;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `hand-card ${isSelected ? "selected" : ""}`;
+      btn.innerHTML = `<div class="hc-top"><span class="hc-emoji">${card.emoji || "💩"}</span><span class="hc-pack">${packInfo.name}</span></div><div class="hc-text">${this._esc(card.text)}</div><div class="hc-foot">${isSelected ? "✅ SELECTED — CLICK LOCK IN" : "Click to preview"}</div>`;
+      btn.addEventListener("click", () => this.handleSelectHandCard(card.id));
+      grid.appendChild(btn);
+    });
   }
 
-  _renderShitLane(state, player, canInteract) {
-    if (!player) return;
-    const activeGuesser = state.players[state.activeGuesserIndex];
-    const isViewingActive = activeGuesser && player.id === activeGuesser.id;
+  _renderTableSubmissions(state) {
+    const grid = this.$("submissions-grid");
+    grid.innerHTML = "";
+    const canSelfVote = state.submissions.length < 3;
+    const isVoting = state.phase === "voting";
+    const isResults = state.phase === "results";
 
-    this.$("lane-owner-label").innerHTML = `
-      <span>${player.avatar} <b>${this._esc(player.name)}'s Shit Lane</b> (${player.lane.length}/${state.settings.targetCards})</span>
-      ${!isViewingActive ? '<span class="badge badge-dim">SPECTATING LANE</span>' : ""}
-    `;
+    this.$("table-heading").textContent = isVoting
+      ? `ANONYMOUS SUBMISSIONS (${state.submissions.length}) — VOTE FOR THE WORST ONE`
+      : `ROUND ${state.roundNumber} RESULTS — WHO PLAYED WHAT`;
 
-    const container = this.$("shit-lane");
-    container.innerHTML = "";
+    state.submissions.forEach((sub, idx) => {
+      const isMyVote = state.myVoteSubId === sub.subId;
+      const blockedSelf = isVoting && sub.isMine && !canSelfVote;
 
-    const showSlots = state.phase === "playing" && isViewingActive;
-    const justWonCardId =
-      state.phase === "reveal" &&
-      (state.lastResult?.type === "correct" || state.lastResult?.type === "steal") &&
-      state.lastResult.playerId === player.id
-        ? state.lastResult.card?.id
-        : null;
+      const cardEl = document.createElement("div");
+      cardEl.className = `sub-card ${isMyVote ? "voted-by-me" : ""} ${isResults && sub.isWinner ? "sub-winner" : ""} ${sub.isMine && isVoting ? "sub-mine" : ""}`;
 
-    for (let i = 0; i <= player.lane.length; i++) {
-      if (showSlots) {
-        const lowLabel = i === 0 ? "1" : String(player.lane[i - 1].rating);
-        const highLabel = i === player.lane.length ? "100" : String(player.lane[i].rating);
-        const rangeText =
-          i === 0
-            ? `< ${highLabel}`
-            : i === player.lane.length
-            ? `> ${lowLabel}`
-            : `${lowLabel} – ${highLabel}`;
+      const topBadge = isResults
+        ? `<span class="sub-author">${sub.authorAvatar} <b>${this._esc(sub.authorName)}</b></span><span class="badge ${sub.isWinner ? "badge-yellow" : "badge-dim"}">${sub.voteCount} vote${sub.voteCount === 1 ? "" : "s"}</span>`
+        : `<span class="badge badge-dim">CARD #${idx + 1}</span>${sub.isMine ? '<span class="badge badge-yellow">YOUR CARD</span>' : '<span class="badge badge-dim">ANONYMOUS</span>'}`;
 
-        const slot = document.createElement("button");
-        slot.type = "button";
-        const isRemoteHover = state.hoveredSlot === i;
-        slot.className = `drop-slot ${canInteract ? "interactive" : "spectator"} ${isRemoteHover ? "remote-hovered" : ""}`;
-        slot.disabled = !canInteract;
-        slot.innerHTML = `
-          <span class="slot-plus">${canInteract ? "+" : "▼"}</span>
-          <span class="slot-range">${rangeText}</span>
-          <span class="slot-cta">${canInteract ? "PLACE HERE" : isRemoteHover ? "EYEBALLING..." : ""}</span>
-        `;
-        if (canInteract) {
-          slot.addEventListener("mouseenter", () => {
-            sound.playHover();
-            this.handleHoverSlot(i);
-          });
-          slot.addEventListener("click", () => this.handleSubmitGuess(i));
-        }
-        container.appendChild(slot);
+      let footerHtml = "";
+      if (isResults) {
+        const voterChips = sub.votes.length
+          ? sub.votes.map((v) => `<span class="voter-chip">${v.avatar} ${this._esc(v.name)}</span>`).join("")
+          : `<span class="no-votes">No votes</span>`;
+        footerHtml = `${sub.isWinner ? '<div class="winner-ribbon">🏆 WORST MISERY (+1 PT)</div>' : ""}<div class="voters-row">${voterChips}</div>`;
       }
 
-      if (i < player.lane.length) {
-        const card = player.lane[i];
-        const tier = getMiseryTier(card.rating);
-        const cardEl = document.createElement("div");
-        cardEl.className = `lane-card ${tier.className} ${card.id === justWonCardId ? "just-added" : ""}`;
-        cardEl.innerHTML = `
-          <div class="lc-header" style="border-color: ${tier.color}">
-            <span class="lc-rating" style="color: ${tier.color}">${card.rating}</span>
-            <span class="lc-emoji">${card.emoji || "💩"}</span>
-          </div>
-          <div class="lc-title">${this._esc(card.title)}</div>
-          <div class="lc-desc">${this._esc(card.desc)}</div>
-          <div class="lc-tier" style="color: ${tier.color}">${tier.label}</div>
-        `;
-        container.appendChild(cardEl);
+      cardEl.innerHTML = `<div class="sub-top">${topBadge}</div><div class="sub-emoji">${sub.card.emoji || "💩"}</div><div class="sub-text">${this._esc(sub.card.text)}</div>${footerHtml}`;
+
+      if (isVoting) {
+        const voteBtn = document.createElement("button");
+        voteBtn.type = "button";
+        voteBtn.className = isMyVote ? "btn-primary btn-full btn-sm" : "btn-secondary btn-full btn-sm";
+        if (blockedSelf) { voteBtn.disabled = true; voteBtn.textContent = "🚫 Can't Vote for Yourself"; }
+        else if (state.myVoteSubId) { voteBtn.disabled = true; voteBtn.textContent = isMyVote ? "✅ YOUR VOTE" : "Vote Locked"; }
+        else { voteBtn.textContent = "VOTE AS WORST 💀"; voteBtn.addEventListener("click", () => this.handleVoteSubmission(sub.subId)); }
+        cardEl.appendChild(voteBtn);
       }
+
+      grid.appendChild(cardEl);
+    });
+
+    const nextBtn = this.$("btn-next-round");
+    nextBtn.classList.toggle("hidden", !isResults);
+    if (isResults) {
+      nextBtn.textContent = state.winnerIds && state.winnerIds.length > 0 ? "VIEW FINAL PODIUM 🏆" : `START ROUND ${state.roundNumber + 1} →`;
     }
   }
 
-  _updateTimerDisplay(turnEndsAt, active) {
+  _updateTimerDisplay(endsAt, active) {
     const el = this.$("game-timer");
     if (this.timerRAF) cancelAnimationFrame(this.timerRAF);
-    if (!active || !turnEndsAt) {
-      el.classList.add("hidden");
-      return;
-    }
+    if (!active || !endsAt) { el.classList.add("hidden"); return; }
     el.classList.remove("hidden");
     const tick = () => {
-      const rem = Math.max(0, Math.ceil((turnEndsAt - Date.now()) / 1000));
+      const rem = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
       el.textContent = `⏱ ${rem}s`;
       el.classList.toggle("urgent", rem <= 10);
-      if (rem > 0 && this.publicState?.phase === "playing") {
-        this.timerRAF = requestAnimationFrame(tick);
-      }
+      if (rem > 0 && (this.viewState?.phase === "picking" || this.viewState?.phase === "voting")) this.timerRAF = requestAnimationFrame(tick);
     };
     tick();
   }
 
   _renderGameOver(state) {
-    const winner = state.players.find((p) => p.id === state.winnerId) || state.players[0];
-    this.$("winner-avatar").textContent = winner?.avatar || "🏆";
-    this.$("winner-name").textContent = `${winner?.name || "Someone"} Survived the Shitstorm!`;
-    this.$("winner-sub").textContent = `Reached ${winner?.lane.length || state.settings.targetCards} cards in ${state.roundNumber} rounds.`;
+    const winners = state.players.filter((p) => state.winnerIds.includes(p.id));
+    const lead = winners[0] || state.players[0];
+    this.$("winner-avatar").textContent = lead?.avatar || "🏆";
+    this.$("winner-name").textContent = winners.length > 1
+      ? `${winners.map((w) => w.name).join(" & ")} Tie for Ultimate Misery!`
+      : `${lead?.name || "Someone"} Wins the Misery Crown!`;
+    this.$("winner-sub").textContent = `Finished after ${state.roundNumber} chaotic rounds.`;
 
     const board = this.$("gameover-leaderboard");
     board.innerHTML = "";
-    const sorted = [...state.players].sort((a, b) => b.lane.length - a.lane.length);
+    const sorted = [...state.players].sort((a, b) => b.score - a.score || b.totalVotes - a.totalVotes);
     sorted.forEach((p, idx) => {
       const row = document.createElement("div");
       row.className = `lb-row ${idx === 0 ? "lb-first" : ""}`;
-      row.innerHTML = `
-        <div class="lb-rank">#${idx + 1}</div>
-        <div class="lb-player">${p.avatar} <b>${this._esc(p.name)}</b></div>
-        <div class="lb-stats">
-          <span>🃏 ${p.lane.length} cards</span>
-          <span>✅ ${p.stats.correct}</span>
-          <span>🚨 ${p.stats.steals} steals</span>
-          <span>❌ ${p.stats.misses}</span>
-        </div>
-      `;
+      row.innerHTML = `<div class="lb-rank">#${idx + 1}</div><div class="lb-player">${p.avatar} <b>${this._esc(p.name)}</b></div><div class="lb-stats"><span>🏆 ${p.score} pts</span><span>🗳️ ${p.totalVotes} total votes</span></div>`;
       board.appendChild(row);
     });
 
@@ -908,14 +768,8 @@ class AppController {
   }
 
   _esc(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  window.app = new AppController();
-});
+window.addEventListener("DOMContentLoaded", () => { window.app = new AppController(); });
